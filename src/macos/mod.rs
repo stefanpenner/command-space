@@ -30,8 +30,9 @@ use objc2_quartz_core::{
 };
 
 use crate::core::frecency::{default_frecency_path, load_frecency, save_frecency};
-use crate::core::{AppEntry, Effect, Event, LauncherMachine};
+use crate::core::{AppEntry, Effect, Event, LaunchTarget, LauncherMachine};
 use crate::macos::hotkey::{register_global_hotkey, HotkeyHandle, HotkeyPreset};
+use crate::rex;
 use crate::scanner::{
     default_app_dirs, default_catalog_cache_path, dir_fingerprint, load_catalog_cache,
     save_catalog_cache, scan_applications,
@@ -241,7 +242,7 @@ struct RowLayers {
     icon: Retained<CALayer>,
     title: Retained<CATextLayer>,
     subtitle: Retained<CATextLayer>,
-    displayed_id: Option<String>,
+    displayed_key: Option<(String, String, String)>,
     displayed_has_icon: bool,
     displayed_selected: bool,
     displayed_visible: bool,
@@ -264,8 +265,8 @@ struct Controller {
     _delegate: Retained<LauncherDelegate>,
     _hotkey: Option<HotkeyHandle>,
     previous_app: Option<Retained<NSRunningApplication>>,
-    icon_cache: HashMap<String, Retained<CGImage>>,
-    label_cache: HashMap<String, (Retained<NSString>, Retained<NSString>)>,
+    icon_cache: HashMap<PathBuf, Retained<CGImage>>,
+    label_cache: HashMap<(String, String, String), (Retained<NSString>, Retained<NSString>)>,
     empty_str: Retained<NSString>,
     active_show_epoch: u64,
     scroll_offset: usize,
@@ -283,6 +284,7 @@ thread_local! {
 }
 
 static SCAN_VERSION: AtomicU64 = AtomicU64::new(1);
+static REX_VERSION: AtomicU64 = AtomicU64::new(0);
 
 fn on_hotkey_pressed() {
     if let Some(mtm) = MainThreadMarker::new() {
@@ -461,9 +463,29 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
 
 fn launch_app_direct(app: &AppEntry) {
     let ws = NSWorkspace::sharedWorkspace();
-    let path_str = NSString::from_str(&app.path.to_string_lossy());
-    let url = NSURL::fileURLWithPath(&path_str);
-    let _ = ws.openURL(&url);
+    match &app.target {
+        LaunchTarget::AppBundle(path) => {
+            let path_str = NSString::from_str(&path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&path_str);
+            let _ = ws.openURL(&url);
+        }
+        LaunchTarget::RexWindow {
+            session_id,
+            window_id,
+            app_path,
+        } => {
+            let path_str = NSString::from_str(&app_path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&path_str);
+            let _ = ws.openURL(&url);
+            if let Some(rex_bin) = rex::find_rex_binary() {
+                let sid = session_id.clone();
+                let wid = window_id.clone();
+                std::thread::spawn(move || {
+                    rex::focus_rex_window(&rex_bin, &sid, &wid);
+                });
+            }
+        }
+    }
 }
 
 fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
@@ -546,7 +568,7 @@ impl Controller {
         let mut added_any = false;
         let px = ICON_SIZE * 2.0; // crisp @2x Retina (40x40 px)
         for app in apps {
-            if self.icon_cache.contains_key(&app.id) {
+            if self.icon_cache.contains_key(&app.path) {
                 continue;
             }
             let cg = autoreleasepool(|_| {
@@ -556,7 +578,7 @@ impl Controller {
                 unsafe { raw.CGImageForProposedRect_context_hints(&mut proposed, None, None) }
             });
             if let Some(cg_img) = cg {
-                self.icon_cache.insert(app.id.clone(), cg_img);
+                self.icon_cache.insert(app.path.clone(), cg_img);
                 added_any = true;
             }
         }
@@ -644,8 +666,13 @@ impl Controller {
                     selected_row_y = Some(row_y);
                 }
 
-                let needs_content = self.rows[i].displayed_id.as_deref() != Some(app.id.as_str());
-                let cached_icon = self.icon_cache.get(&app.id);
+                let needs_content = match &self.rows[i].displayed_key {
+                    Some((id, name, sub)) => {
+                        id != &app.id || name != &app.name || sub != &app.subtitle
+                    }
+                    None => true,
+                };
+                let cached_icon = self.icon_cache.get(&app.path);
                 let needs_icon =
                     needs_content || (!self.rows[i].displayed_has_icon && cached_icon.is_some());
                 let needs_vis = !self.rows[i].displayed_visible;
@@ -681,9 +708,10 @@ impl Controller {
                 }
 
                 if needs_content {
+                    let key = (app.id.clone(), app.name.clone(), app.subtitle.clone());
                     let (title_str, sub_str) = self
                         .label_cache
-                        .entry(app.id.clone())
+                        .entry(key.clone())
                         .or_insert_with(|| {
                             (
                                 NSString::from_str(&app.name),
@@ -697,7 +725,7 @@ impl Controller {
                         row.title.setString(Some(t_obj));
                         row.subtitle.setString(Some(s_obj));
                     }
-                    row.displayed_id = Some(app.id.clone());
+                    row.displayed_key = Some(key);
                 }
 
                 let row = &mut self.rows[i];
@@ -709,7 +737,7 @@ impl Controller {
                 let row = &mut self.rows[i];
                 row.container.setHidden(true);
                 row.displayed_visible = false;
-                row.displayed_id = None;
+                row.displayed_key = None;
                 row.displayed_has_icon = false;
                 row.displayed_selected = false;
             }
@@ -826,6 +854,48 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
     });
 }
 
+fn spawn_rex_watcher() {
+    let Some(rex_bin) = rex::find_rex_binary() else {
+        return;
+    };
+    let rex_app = rex::find_rex_app();
+
+    std::thread::spawn(move || {
+        let mut last_sig: Vec<(String, String, String)> = Vec::new();
+        let mut last_refresh = Instant::now() - Duration::from_secs(10);
+
+        let mut publish_if_changed = |force: bool| {
+            if !force && last_refresh.elapsed() < Duration::from_millis(80) {
+                return;
+            }
+            last_refresh = Instant::now();
+            let tabs = rex::fetch_rex_tabs(&rex_bin, &rex_app);
+            let sig: Vec<(String, String, String)> = tabs
+                .iter()
+                .map(|t| (t.id.clone(), t.name.clone(), t.subtitle.clone()))
+                .collect();
+            if sig != last_sig {
+                last_sig = sig;
+                let ver = REX_VERSION.fetch_add(1, Ordering::AcqRel) + 1;
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        dispatch_event(mtm, Event::RexTabsUpdated { ver, tabs });
+                    }
+                });
+            }
+        };
+
+        loop {
+            publish_if_changed(true);
+            rex::stream_rex_events(&rex_bin, || {
+                publish_if_changed(false);
+            });
+            // If Rex server isn't running or restarted, back off cleanly before reconnecting.
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
 fn build_row_layers(
     scale: f64,
     title_font: &NSFont,
@@ -875,7 +945,7 @@ fn build_row_layers(
         icon,
         title,
         subtitle,
-        displayed_id: None,
+        displayed_key: None,
         displayed_has_icon: false,
         displayed_selected: false,
         displayed_visible: false,
@@ -1084,6 +1154,7 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
         spawn_icon_prewarmer(prewarm_list);
     }
     spawn_background_scanner(had_warm_cache, initial_snapshot);
+    spawn_rex_watcher();
     // Start Sparkle 2 asynchronously after launch so startup latency stays untouched.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(3));

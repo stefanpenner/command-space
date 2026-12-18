@@ -4,7 +4,7 @@ pub mod matcher;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use matcher::{AppEntry, FuzzyRanker, RankedMatch};
+pub use matcher::{AppEntry, FuzzyRanker, LaunchTarget, RankedMatch};
 
 /// Panel visibility from `spec/Launcher.tla` (`panel \in {"Hidden", "Visible"}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub enum Event {
     Confirm,
     /// `ApplyScan(s)` from background filesystem scanner
     ScanCompleted { ver: u64, apps: Vec<AppEntry> },
+    /// Live Rex tab/session updates from `rex events`
+    RexTabsUpdated { ver: u64, tabs: Vec<AppEntry> },
 }
 
 /// Side effects executed by the thin macOS AppKit shell.
@@ -57,8 +59,11 @@ pub struct LauncherMachine {
     results: Vec<RankedMatch>,
     selected_idx: Option<usize>,
     frecency: HashMap<String, u32>,
+    app_catalog: Vec<Arc<AppEntry>>,
+    rex_catalog: Vec<Arc<AppEntry>>,
     index_catalog: Vec<Arc<AppEntry>>,
     index_ver: u64,
+    rex_ver: u64,
     ranker: FuzzyRanker,
 }
 
@@ -77,12 +82,23 @@ impl LauncherMachine {
             results: Vec::new(),
             selected_idx: None,
             frecency,
+            app_catalog: catalog.clone(),
+            rex_catalog: Vec::new(),
             index_catalog: catalog,
             index_ver: initial_ver,
+            rex_ver: 0,
             ranker: FuzzyRanker::default(),
         };
         machine.assert_invariants();
         machine
+    }
+
+    fn rebuild_merged_catalog(&mut self) {
+        let mut merged = Vec::with_capacity(self.app_catalog.len() + self.rex_catalog.len());
+        merged.extend(self.app_catalog.iter().cloned());
+        merged.extend(self.rex_catalog.iter().cloned());
+        merged.sort_unstable_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id)));
+        self.index_catalog = merged;
     }
 
     pub fn panel(&self) -> PanelVisibility {
@@ -262,12 +278,30 @@ impl LauncherMachine {
             Event::ScanCompleted { ver, apps } => {
                 // TLA+ `IndexMonotonic`: ignore stale/out-of-order scans.
                 if ver > self.index_ver {
-                    let mut catalog: Vec<Arc<AppEntry>> = apps.into_iter().map(Arc::new).collect();
-                    catalog.sort_unstable_by(|a, b| {
-                        a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id))
-                    });
-                    self.index_catalog = catalog;
+                    self.app_catalog = apps.into_iter().map(Arc::new).collect();
                     self.index_ver = ver;
+                    self.rebuild_merged_catalog();
+                    if self.panel == PanelVisibility::Visible {
+                        let old_results = std::mem::take(&mut self.results);
+                        let old_idx = self.selected_idx;
+                        let new_results = self.ranker.rank_and_filter(
+                            &self.query,
+                            &self.index_catalog,
+                            &self.frecency,
+                        );
+                        self.selected_idx =
+                            Self::preserve_selection(&old_results, old_idx, &new_results);
+                        self.results = new_results;
+                        effects.push(Effect::Render);
+                    }
+                }
+            }
+
+            Event::RexTabsUpdated { ver, tabs } => {
+                if ver > self.rex_ver {
+                    self.rex_catalog = tabs.into_iter().map(Arc::new).collect();
+                    self.rex_ver = ver;
+                    self.rebuild_merged_catalog();
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);
                         let old_idx = self.selected_idx;
@@ -472,5 +506,43 @@ mod tests {
         assert_eq!(m.selected_idx(), Some(1));
         m.handle(Event::MoveDown);
         assert_eq!(m.selected_idx(), Some(0));
+    }
+
+    #[test]
+    fn rex_tabs_merge_with_apps_without_clobbering_either_source() {
+        let mut m = LauncherMachine::new(vec![app("Safari"), app("Notes")], 1, HashMap::new());
+        m.handle(Event::HotkeyPressed);
+
+        let rex_tab = AppEntry::new_with_target(
+            "rex:session:1:window:1".into(),
+            "Bazel delta".into(),
+            PathBuf::from("/Applications/Rex.app"),
+            "Rex · starlift-flywheel".into(),
+            LaunchTarget::RexWindow {
+                session_id: "session:1".into(),
+                window_id: "window:1".into(),
+                app_path: PathBuf::from("/Applications/Rex.app"),
+            },
+        );
+        m.handle(Event::RexTabsUpdated {
+            ver: 1,
+            tabs: vec![rex_tab],
+        });
+        assert_eq!(m.results().len(), 3);
+
+        // App scan must keep Rex tabs intact.
+        m.handle(Event::ScanCompleted {
+            ver: 2,
+            apps: vec![app("Safari")],
+        });
+        assert_eq!(m.results().len(), 2);
+
+        m.handle(Event::QueryChanged("baz".into()));
+        assert_eq!(m.results().len(), 1);
+        assert_eq!(m.results()[0].app.name, "Bazel delta");
+        assert!(matches!(
+            m.results()[0].app.target,
+            LaunchTarget::RexWindow { .. }
+        ));
     }
 }

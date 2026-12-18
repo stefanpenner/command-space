@@ -42,10 +42,20 @@ fn compute_query_mask(query: &str) -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTarget {
+    AppBundle(PathBuf),
+    RexWindow {
+        session_id: String,
+        window_id: String,
+        app_path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
-    /// Canonical identifier (normalized path string).
+    /// Canonical identifier (normalized path string or `rex:<session>:<window>`).
     pub id: String,
-    /// Display name shown in the launcher (e.g. "Visual Studio Code").
+    /// Display name shown in the launcher (e.g. "Visual Studio Code" or "Bazel delta").
     pub name: String,
     /// Pre-lowercased name for zero-allocation deterministic sorting.
     pub name_lower: String,
@@ -53,14 +63,27 @@ pub struct AppEntry {
     pub ascii_mask: u64,
     /// Pre-converted UTF-32 haystack so keystrokes avoid UTF-8 -> UTF-32 conversion.
     pub name_utf32: Utf32String,
-    /// Path to the `.app` bundle.
+    /// Path used for icon lookup (the `.app` bundle, or `/Applications/Rex.app` for Rex tabs).
     pub path: PathBuf,
-    /// Compact directory label (e.g. "/Applications").
+    /// Compact right-aligned label (e.g. "/Applications" or "Rex · starlift-flywheel").
     pub subtitle: String,
+    /// Action executed when confirmed.
+    pub target: LaunchTarget,
 }
 
 impl AppEntry {
     pub fn new(id: String, name: String, path: PathBuf, subtitle: String) -> Self {
+        let target = LaunchTarget::AppBundle(path.clone());
+        Self::new_with_target(id, name, path, subtitle, target)
+    }
+
+    pub fn new_with_target(
+        id: String,
+        name: String,
+        path: PathBuf,
+        subtitle: String,
+        target: LaunchTarget,
+    ) -> Self {
         let name_lower = name.to_lowercase();
         let ascii_mask = compute_name_mask(&name_lower);
         let name_utf32 = Utf32String::from(name.as_str());
@@ -72,6 +95,7 @@ impl AppEntry {
             name_utf32,
             path,
             subtitle,
+            target,
         }
     }
 }
