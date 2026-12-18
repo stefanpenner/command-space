@@ -10,18 +10,22 @@ use std::time::{Duration, Instant};
 use dispatch2::DispatchQueue;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
-    NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSImage, NSImageScaling,
-    NSImageView, NSMenu, NSMenuItem, NSPanel, NSResponder, NSScreen, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
+    NSResponder, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
+use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL};
-use objc2_quartz_core::CATransaction;
+use objc2_quartz_core::{
+    kCAAlignmentRight, kCAGravityResizeAspect, kCATruncationEnd, CALayer, CATextLayer,
+    CATransaction,
+};
 
 use crate::core::frecency::{default_frecency_path, load_frecency, save_frecency};
 use crate::core::{AppEntry, Effect, Event, LauncherMachine};
@@ -52,6 +56,10 @@ fn rgb(r: u8, g: u8, b: u8, a: f64) -> Retained<NSColor> {
 
 fn white(a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, a)
+}
+
+fn cg_rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
 }
 
 // ---------------------------------------------------------------------------
@@ -220,12 +228,11 @@ define_class!(
     unsafe impl NSTextFieldDelegate for LauncherDelegate {}
 );
 
-struct RowWidgets {
-    container: Retained<NSView>,
-    icon: Retained<NSImageView>,
-    title: Retained<NSTextField>,
-    subtitle: Retained<NSTextField>,
-    // Cached state for minimal-diff rendering
+struct RowLayers {
+    container: Retained<CALayer>,
+    icon: Retained<CALayer>,
+    title: Retained<CATextLayer>,
+    subtitle: Retained<CATextLayer>,
     displayed_id: Option<String>,
     displayed_has_icon: bool,
     displayed_selected: bool,
@@ -238,22 +245,21 @@ struct Controller {
     frecency_path: Option<PathBuf>,
     panel: Retained<LauncherPanel>,
     root_view: Retained<NSView>,
-    header_bg: Retained<NSView>,
-    top_sheen: Retained<NSView>,
+    header_bg: Retained<CALayer>,
+    top_sheen: Retained<CALayer>,
     search_field: Retained<NSTextField>,
-    divider: Retained<NSView>,
-    selection_pill: Retained<NSView>,
+    divider: Retained<CALayer>,
+    selection_pill: Retained<CALayer>,
     selection_pill_visible: bool,
     selection_pill_y: f64,
-    rows: Vec<RowWidgets>,
+    rows: Vec<RowLayers>,
     _delegate: Retained<LauncherDelegate>,
     _hotkey: Option<HotkeyHandle>,
-    icon_cache: HashMap<String, Retained<NSImage>>,
+    icon_cache: HashMap<String, Retained<CGImage>>,
     active_show_epoch: u64,
     scroll_offset: usize,
     anchor_top_y: f64,
     anchor_x: f64,
-    // Cached geometry to avoid redundant WindowServer resizes
     last_anchor_x: f64,
     last_anchor_top_y: f64,
     last_height: f64,
@@ -372,7 +378,6 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
     }
 }
 
-/// Direct in-process LaunchServices launch via NSWorkspace (no fork/exec overhead).
 fn launch_app_direct(app: &AppEntry) {
     let ws = NSWorkspace::sharedWorkspace();
     let path_str = NSString::from_str(&app.path.to_string_lossy());
@@ -380,8 +385,6 @@ fn launch_app_direct(app: &AppEntry) {
     let _ = ws.openURL(&url);
 }
 
-/// Attaches a hidden standard Edit menu so Cmd+A, Cmd+C, Cmd+V, Cmd+X, Cmd+Z,
-/// and Shift+Cmd+Z route natively to the NSTextField field editor.
 fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let main_menu = NSMenu::new(mtm);
 
@@ -465,26 +468,16 @@ impl Controller {
             if self.icon_cache.contains_key(&app.id) {
                 continue;
             }
-            let small_icon = autoreleasepool(|_| {
+            let cg = autoreleasepool(|_| {
                 let path_str = NSString::from_str(&app.path.to_string_lossy());
                 let raw = ws.iconForFile(&path_str);
                 let mut proposed = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(px, px));
-                let cg = unsafe {
-                    raw.CGImageForProposedRect_context_hints(&mut proposed, None, None)
-                };
-                if let Some(cg_img) = cg {
-                    NSImage::initWithCGImage_size(
-                        NSImage::alloc(),
-                        &cg_img,
-                        NSSize::new(ICON_SIZE, ICON_SIZE),
-                    )
-                } else {
-                    raw.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
-                    raw
-                }
+                unsafe { raw.CGImageForProposedRect_context_hints(&mut proposed, None, None) }
             });
-            self.icon_cache.insert(app.id.clone(), small_icon);
-            added_any = true;
+            if let Some(cg_img) = cg {
+                self.icon_cache.insert(app.id.clone(), cg_img);
+                added_any = true;
+            }
         }
         added_any
     }
@@ -528,28 +521,31 @@ impl Controller {
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(PANEL_WIDTH, height),
             ));
-            self.header_bg.setFrame(NSRect::new(
-                NSPoint::new(0.0, height - HEADER_HEIGHT),
-                NSSize::new(PANEL_WIDTH, HEADER_HEIGHT),
-            ));
-            self.top_sheen.setFrame(NSRect::new(
-                NSPoint::new(CORNER_RADIUS, height - 1.0),
-                NSSize::new(PANEL_WIDTH - CORNER_RADIUS * 2.0, 0.5),
+            self.header_bg
+                .setFrame(cg_rect(0.0, height - HEADER_HEIGHT, PANEL_WIDTH, HEADER_HEIGHT));
+            self.top_sheen.setFrame(cg_rect(
+                CORNER_RADIUS,
+                height - 1.0,
+                PANEL_WIDTH - CORNER_RADIUS * 2.0,
+                0.5,
             ));
             self.search_field.setFrame(NSRect::new(
                 NSPoint::new(18.0, height - 39.0),
                 NSSize::new(PANEL_WIDTH - 36.0, 25.0),
             ));
             self.divider.setHidden(visible_count == 0);
-            self.divider.setFrame(NSRect::new(
-                NSPoint::new(0.0, height - HEADER_HEIGHT - DIVIDER_HEIGHT),
-                NSSize::new(PANEL_WIDTH, DIVIDER_HEIGHT),
+            self.divider.setFrame(cg_rect(
+                0.0,
+                height - HEADER_HEIGHT - DIVIDER_HEIGHT,
+                PANEL_WIDTH,
+                DIVIDER_HEIGHT,
             ));
         }
 
         let selected = self.machine.selected_idx();
         let mut selected_row_y: Option<f64> = None;
         let mut missing_icons: Vec<Arc<AppEntry>> = Vec::new();
+        let row_w = PANEL_WIDTH - 16.0;
 
         for i in 0..MAX_VISIBLE_ROWS {
             let abs_idx = self.scroll_offset + i;
@@ -587,28 +583,35 @@ impl Controller {
                 }
 
                 if needs_frame {
-                    row.container.setFrameOrigin(NSPoint::new(8.0, row_y));
+                    row.container.setFrame(cg_rect(8.0, row_y, row_w, ROW_HEIGHT));
                     row.displayed_y = row_y;
                 }
 
                 if needs_icon {
-                    row.icon.setImage(cached_icon.map(|img| &**img));
+                    unsafe {
+                        let contents = cached_icon.map(|cg| {
+                            let ptr: *const CGImage = &**cg;
+                            &*(ptr as *const AnyObject)
+                        });
+                        row.icon.setContents(contents);
+                    }
                     row.displayed_has_icon = cached_icon.is_some();
                 }
 
                 if needs_content {
                     let title_str = NSString::from_str(&app.name);
-                    row.title.setStringValue(&title_str);
                     let sub_str = NSString::from_str(&app.subtitle);
-                    row.subtitle.setStringValue(&sub_str);
+                    unsafe {
+                        let t_obj: &AnyObject = &*(Retained::as_ptr(&title_str) as *const AnyObject);
+                        let s_obj: &AnyObject = &*(Retained::as_ptr(&sub_str) as *const AnyObject);
+                        row.title.setString(Some(t_obj));
+                        row.subtitle.setString(Some(s_obj));
+                    }
                     row.displayed_id = Some(app.id.clone());
                 }
 
                 if needs_sel {
-                    // Pure GPU-composited opacity change: zero CoreText CPU re-rasterization.
-                    if let Some(layer) = row.container.layer() {
-                        layer.setOpacity(if is_selected { 1.0 } else { 0.74 });
-                    }
+                    row.container.setOpacity(if is_selected { 1.0 } else { 0.74 });
                     row.displayed_selected = is_selected;
                 }
             } else if self.rows[i].displayed_visible {
@@ -621,7 +624,6 @@ impl Controller {
             }
         }
 
-        // Move the single shared selection pill (with amber accent bar) in O(1).
         match selected_row_y {
             Some(y) => {
                 if !self.selection_pill_visible {
@@ -629,7 +631,7 @@ impl Controller {
                     self.selection_pill_visible = true;
                 }
                 if (self.selection_pill_y - y).abs() > 0.01 {
-                    self.selection_pill.setFrameOrigin(NSPoint::new(8.0, y));
+                    self.selection_pill.setFrame(cg_rect(8.0, y, row_w, ROW_HEIGHT));
                     self.selection_pill_y = y;
                 }
             }
@@ -733,52 +735,51 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
     });
 }
 
-fn build_row(
-    mtm: MainThreadMarker,
+fn build_row_layers(
+    scale: f64,
     title_font: &NSFont,
     sub_font: &NSFont,
     title_color: &NSColor,
     sub_color: &NSColor,
-    empty: &NSString,
-) -> RowWidgets {
+) -> RowLayers {
     let row_w = PANEL_WIDTH - 16.0;
-    let container = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(8.0, 0.0), NSSize::new(row_w, ROW_HEIGHT)),
-    );
-    container.setWantsLayer(true);
+    let container = CALayer::layer();
+    container.setFrame(cg_rect(8.0, 0.0, row_w, ROW_HEIGHT));
     container.setHidden(true);
 
     let icon_y = (ROW_HEIGHT - ICON_SIZE) / 2.0;
-    let icon = NSImageView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(14.0, icon_y), NSSize::new(ICON_SIZE, ICON_SIZE)),
-    );
-    icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    container.addSubview(&icon);
+    let icon = CALayer::layer();
+    icon.setFrame(cg_rect(14.0, icon_y, ICON_SIZE, ICON_SIZE));
+    icon.setContentsScale(scale);
+    icon.setContentsGravity(unsafe { kCAGravityResizeAspect });
+    container.addSublayer(&icon);
 
-    let title = NSTextField::labelWithString(empty, mtm);
-    title.setFrame(NSRect::new(
-        NSPoint::new(44.0, 9.0),
-        NSSize::new(row_w - 220.0, 19.0),
-    ));
-    title.setFont(Some(title_font));
-    title.setTextColor(Some(title_color));
-    title.setMaximumNumberOfLines(1);
-    container.addSubview(&title);
+    let title = CATextLayer::layer();
+    title.setFrame(cg_rect(44.0, 10.0, row_w - 220.0, 18.0));
+    title.setContentsScale(scale);
+    title.setFontSize(13.5);
+    title.setForegroundColor(Some(&title_color.CGColor()));
+    title.setTruncationMode(unsafe { kCATruncationEnd });
+    unsafe {
+        let f_ptr: *const NSFont = title_font;
+        title.setFont(Some(&*(f_ptr as *const CFType)));
+    }
+    container.addSublayer(&title);
 
-    let subtitle = NSTextField::labelWithString(empty, mtm);
-    subtitle.setFrame(NSRect::new(
-        NSPoint::new(row_w - 170.0, 11.0),
-        NSSize::new(158.0, 15.0),
-    ));
-    subtitle.setFont(Some(sub_font));
-    subtitle.setTextColor(Some(sub_color));
-    subtitle.setAlignment(NSTextAlignment::Right);
-    subtitle.setMaximumNumberOfLines(1);
-    container.addSubview(&subtitle);
+    let subtitle = CATextLayer::layer();
+    subtitle.setFrame(cg_rect(row_w - 170.0, 12.0, 158.0, 14.0));
+    subtitle.setContentsScale(scale);
+    subtitle.setFontSize(10.5);
+    subtitle.setForegroundColor(Some(&sub_color.CGColor()));
+    subtitle.setAlignmentMode(unsafe { kCAAlignmentRight });
+    subtitle.setTruncationMode(unsafe { kCATruncationEnd });
+    unsafe {
+        let f_ptr: *const NSFont = sub_font;
+        subtitle.setFont(Some(&*(f_ptr as *const CFType)));
+    }
+    container.addSublayer(&subtitle);
 
-    RowWidgets {
+    RowLayers {
         container,
         icon,
         title,
@@ -833,44 +834,71 @@ fn build_controller(
     );
     panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
+    let scale = NSScreen::mainScreen(mtm)
+        .map(|s| s.backingScaleFactor())
+        .unwrap_or(2.0);
+
     let root_view = NSView::initWithFrame(
         mtm.alloc(),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
     );
     root_view.setWantsLayer(true);
-    if let Some(layer) = root_view.layer() {
-        layer.setBackgroundColor(Some(&rgb(10, 11, 15, 0.985).CGColor()));
-        layer.setCornerRadius(CORNER_RADIUS);
-        layer.setMasksToBounds(true);
-        layer.setBorderWidth(0.5);
-        layer.setBorderColor(Some(&white(0.09).CGColor()));
-    }
+    let root_layer = root_view.layer().expect("layer-backed root_view");
+    root_layer.setBackgroundColor(Some(&rgb(10, 11, 15, 0.985).CGColor()));
+    root_layer.setCornerRadius(CORNER_RADIUS);
+    root_layer.setMasksToBounds(true);
+    root_layer.setBorderWidth(0.5);
+    root_layer.setBorderColor(Some(&white(0.09).CGColor()));
 
-    let header_bg = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
-    );
-    header_bg.setWantsLayer(true);
-    if let Some(layer) = header_bg.layer() {
-        layer.setBackgroundColor(Some(&rgb(5, 6, 9, 1.0).CGColor()));
-    }
-    root_view.addSubview(&header_bg);
+    let header_bg = CALayer::layer();
+    header_bg.setFrame(cg_rect(0.0, 0.0, PANEL_WIDTH, HEADER_HEIGHT));
+    header_bg.setBackgroundColor(Some(&rgb(5, 6, 9, 1.0).CGColor()));
+    root_layer.addSublayer(&header_bg);
 
-    let top_sheen = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(
-            NSPoint::new(CORNER_RADIUS, HEADER_HEIGHT - 1.0),
-            NSSize::new(PANEL_WIDTH - CORNER_RADIUS * 2.0, 0.5),
-        ),
-    );
-    top_sheen.setWantsLayer(true);
-    if let Some(layer) = top_sheen.layer() {
-        layer.setBackgroundColor(Some(&white(0.065).CGColor()));
-    }
-    root_view.addSubview(&top_sheen);
+    let top_sheen = CALayer::layer();
+    top_sheen.setFrame(cg_rect(
+        CORNER_RADIUS,
+        HEADER_HEIGHT - 1.0,
+        PANEL_WIDTH - CORNER_RADIUS * 2.0,
+        0.5,
+    ));
+    top_sheen.setBackgroundColor(Some(&white(0.065).CGColor()));
+    root_layer.addSublayer(&top_sheen);
 
-    let fg = rgb(244, 244, 246, 1.0); // StarLift --fg
-    let sub_color = rgb(161, 164, 178, 0.9); // StarLift --muted
+    let divider = CALayer::layer();
+    divider.setFrame(cg_rect(0.0, 0.0, PANEL_WIDTH, DIVIDER_HEIGHT));
+    divider.setBackgroundColor(Some(&white(0.08).CGColor()));
+    divider.setHidden(true);
+    root_layer.addSublayer(&divider);
+
+    let row_w = PANEL_WIDTH - 16.0;
+    let selection_pill = CALayer::layer();
+    selection_pill.setFrame(cg_rect(8.0, 0.0, row_w, ROW_HEIGHT));
+    selection_pill.setBackgroundColor(Some(&white(0.055).CGColor()));
+    selection_pill.setCornerRadius(7.0);
+    selection_pill.setMasksToBounds(true);
+    selection_pill.setBorderWidth(0.5);
+    selection_pill.setBorderColor(Some(&white(0.08).CGColor()));
+    let accent_bar = CALayer::layer();
+    accent_bar.setFrame(cg_rect(4.0, (ROW_HEIGHT - 16.0) / 2.0, 2.5, 16.0));
+    accent_bar.setBackgroundColor(Some(&rgb(240, 185, 91, 0.92).CGColor()));
+    accent_bar.setCornerRadius(1.25);
+    selection_pill.addSublayer(&accent_bar);
+    selection_pill.setHidden(true);
+    root_layer.addSublayer(&selection_pill);
+
+    let fg = rgb(244, 244, 246, 1.0);
+    let sub_color = rgb(161, 164, 178, 0.9);
+    let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
+    let sub_font =
+        NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
+
+    let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
+    for _ in 0..MAX_VISIBLE_ROWS {
+        let row = build_row_layers(scale, &title_font, &sub_font, &fg, &sub_color);
+        root_layer.addSublayer(&row.container);
+        rows.push(row);
+    }
 
     let search_field = NSTextField::initWithFrame(
         mtm.alloc(),
@@ -887,59 +915,6 @@ fn build_controller(
         search_field.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     }
     root_view.addSubview(&search_field);
-
-    let divider = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, DIVIDER_HEIGHT)),
-    );
-    divider.setWantsLayer(true);
-    if let Some(layer) = divider.layer() {
-        layer.setBackgroundColor(Some(&white(0.08).CGColor()));
-    }
-    divider.setHidden(true);
-    root_view.addSubview(&divider);
-
-    // Single shared floating selection pill + StarLift amber accent bar (placed behind rows).
-    let row_w = PANEL_WIDTH - 16.0;
-    let selection_pill = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(8.0, 0.0), NSSize::new(row_w, ROW_HEIGHT)),
-    );
-    selection_pill.setWantsLayer(true);
-    if let Some(layer) = selection_pill.layer() {
-        layer.setBackgroundColor(Some(&white(0.055).CGColor()));
-        layer.setCornerRadius(7.0);
-        layer.setMasksToBounds(true);
-        layer.setBorderWidth(0.5);
-        layer.setBorderColor(Some(&white(0.08).CGColor()));
-    }
-    let accent_bar = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(
-            NSPoint::new(4.0, (ROW_HEIGHT - 16.0) / 2.0),
-            NSSize::new(2.5, 16.0),
-        ),
-    );
-    accent_bar.setWantsLayer(true);
-    if let Some(layer) = accent_bar.layer() {
-        layer.setBackgroundColor(Some(&rgb(240, 185, 91, 0.92).CGColor()));
-        layer.setCornerRadius(1.25);
-    }
-    selection_pill.addSubview(&accent_bar);
-    selection_pill.setHidden(true);
-    root_view.addSubview(&selection_pill);
-
-    let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
-    let sub_font =
-        NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
-    let empty = NSString::from_str("");
-
-    let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
-    for _ in 0..MAX_VISIBLE_ROWS {
-        let row = build_row(mtm, &title_font, &sub_font, &fg, &sub_color, &empty);
-        root_view.addSubview(&row.container);
-        rows.push(row);
-    }
 
     panel.setContentView(Some(&root_view));
 
@@ -1061,7 +1036,6 @@ fn current_rss_mb() -> f64 {
     }
 }
 
-/// Deterministic end-to-end AppKit benchmark used by `autoresearch/eval.sh`.
 pub fn run_bench() -> Result<(), String> {
     let t0 = Instant::now();
     let mtm = MainThreadMarker::new().ok_or("command-space must run on the main thread")?;
