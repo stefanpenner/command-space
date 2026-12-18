@@ -266,7 +266,7 @@ struct Controller {
     divider: Retained<NSView>,
     rows: Vec<RowWidgets>,
     _delegate: Retained<LauncherDelegate>,
-    _hotkey: HotkeyHandle,
+    _hotkey: Option<HotkeyHandle>,
     icon_cache: HashMap<String, Retained<NSImage>>,
     active_show_epoch: u64,
     scroll_offset: usize,
@@ -998,7 +998,7 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
             divider,
             rows,
             _delegate: delegate,
-            _hotkey: hotkey,
+            _hotkey: Some(hotkey),
             icon_cache: HashMap::with_capacity(app_count),
             active_show_epoch: 0,
             scroll_offset: 0,
@@ -1045,5 +1045,254 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     );
 
     app.run();
+    Ok(())
+}
+
+fn current_rss_mb() -> f64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rusage {
+        ru_utime: [i64; 2],
+        ru_stime: [i64; 2],
+        ru_maxrss: i64,
+        _rest: [i64; 13],
+    }
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    let mut r = Rusage::default();
+    if unsafe { getrusage(0, &mut r) } == 0 {
+        r.ru_maxrss as f64 / (1024.0 * 1024.0)
+    } else {
+        0.0
+    }
+}
+
+/// Deterministic end-to-end AppKit benchmark used by `autoresearch/eval.sh`.
+pub fn run_bench() -> Result<(), String> {
+    let t0 = Instant::now();
+    let mtm = MainThreadMarker::new().ok_or("command-space must run on the main thread")?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let t_app = t0.elapsed();
+
+    let frecency_path = default_frecency_path();
+    let frecency = frecency_path
+        .as_deref()
+        .map(load_frecency)
+        .unwrap_or_default();
+
+    let cache_path = default_catalog_cache_path();
+    let initial_apps = cache_path
+        .as_deref()
+        .and_then(load_catalog_cache)
+        .unwrap_or_else(scan_applications);
+    let app_count = initial_apps.len();
+    let machine = LauncherMachine::new(initial_apps, 1, frecency);
+    let all_apps: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
+    let t_catalog = t0.elapsed();
+
+    let palette = ThemePalette::starlift();
+    let delegate: Retained<LauncherDelegate> =
+        unsafe { objc2::msg_send![mtm.alloc::<LauncherDelegate>(), init] };
+
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let initial_rect = NSRect::new(
+        NSPoint::new(400.0, 600.0),
+        NSSize::new(PANEL_WIDTH, HEADER_HEIGHT),
+    );
+    let panel: Retained<LauncherPanel> = unsafe {
+        objc2::msg_send![
+            mtm.alloc::<LauncherPanel>(),
+            initWithContentRect: initial_rect,
+            styleMask: style,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+
+    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+        panel.setAppearance(Some(&dark));
+    }
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(true);
+    panel.setMovableByWindowBackground(false);
+    panel.setHidesOnDeactivate(false);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    let root_view = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
+    );
+    root_view.setWantsLayer(true);
+    if let Some(layer) = root_view.layer() {
+        layer.setBackgroundColor(Some(&rgb(10, 11, 15, 0.985).CGColor()));
+        layer.setCornerRadius(CORNER_RADIUS);
+        layer.setMasksToBounds(true);
+        layer.setBorderWidth(0.5);
+        layer.setBorderColor(Some(&white(0.09).CGColor()));
+    }
+
+    let header_bg = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
+    );
+    header_bg.setWantsLayer(true);
+    if let Some(layer) = header_bg.layer() {
+        layer.setBackgroundColor(Some(&rgb(5, 6, 9, 1.0).CGColor()));
+    }
+    root_view.addSubview(&header_bg);
+
+    let top_sheen = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(
+            NSPoint::new(CORNER_RADIUS, HEADER_HEIGHT - 1.0),
+            NSSize::new(PANEL_WIDTH - CORNER_RADIUS * 2.0, 0.5),
+        ),
+    );
+    top_sheen.setWantsLayer(true);
+    if let Some(layer) = top_sheen.layer() {
+        layer.setBackgroundColor(Some(&white(0.065).CGColor()));
+    }
+    root_view.addSubview(&top_sheen);
+
+    let search_field = NSTextField::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(18.0, 14.0), NSSize::new(PANEL_WIDTH - 36.0, 25.0)),
+    );
+    search_field.setBezeled(false);
+    search_field.setBordered(false);
+    search_field.setDrawsBackground(false);
+    search_field.setFocusRingType(NSFocusRingType::None);
+    search_field.setFont(Some(&NSFont::systemFontOfSize(17.0)));
+    search_field.setTextColor(Some(&rgb(244, 244, 246, 1.0)));
+    search_field.setPlaceholderString(Some(&NSString::from_str("Open…")));
+    unsafe {
+        search_field.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    }
+    root_view.addSubview(&search_field);
+
+    let divider = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, DIVIDER_HEIGHT)),
+    );
+    divider.setWantsLayer(true);
+    if let Some(layer) = divider.layer() {
+        layer.setBackgroundColor(Some(&white(0.08).CGColor()));
+    }
+    divider.setHidden(true);
+    root_view.addSubview(&divider);
+
+    let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
+    let sub_font =
+        NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
+
+    let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
+    for i in 0..MAX_VISIBLE_ROWS {
+        let row = build_row(mtm, i, &delegate, &palette, &title_font, &sub_font);
+        root_view.addSubview(&row.container);
+        rows.push(row);
+    }
+
+    panel.setContentView(Some(&root_view));
+
+    CONTROLLER.with(|cell| {
+        *cell.borrow_mut() = Some(Controller {
+            machine,
+            frecency_path,
+            palette,
+            panel,
+            root_view,
+            header_bg,
+            top_sheen,
+            search_field,
+            divider,
+            rows,
+            _delegate: delegate,
+            _hotkey: None,
+            icon_cache: HashMap::with_capacity(app_count),
+            active_show_epoch: 0,
+            scroll_offset: 0,
+            anchor_top_y: 700.0,
+            anchor_x: 400.0,
+            last_anchor_x: -1.0,
+            last_anchor_top_y: -1.0,
+            last_height: -1.0,
+        });
+    });
+
+    let t_ui = t0.elapsed();
+
+    // First cold show
+    dispatch_event(mtm, Event::HotkeyPressed);
+    let t_cold_show = t0.elapsed();
+
+    // Pre-warm icons like steady-state resident daemon
+    CONTROLLER.with(|cell| {
+        if let Some(ctrl) = cell.borrow_mut().as_mut() {
+            let _ = ctrl.warm_icon_batch(&all_apps);
+        }
+    });
+
+    // Measure warm toggle off + warm toggle on (10 cycles)
+    let mut warm_show_samples_us = Vec::with_capacity(10);
+    for _ in 0..10 {
+        dispatch_event(mtm, Event::Escape);
+        let ts = Instant::now();
+        dispatch_event(mtm, Event::HotkeyPressed);
+        warm_show_samples_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    warm_show_samples_us.sort_by(|a, b| a.total_cmp(b));
+    let warm_show_ms = warm_show_samples_us[warm_show_samples_us.len() / 2] / 1000.0;
+
+    // Measure real AppKit keystroke + render latency
+    let queries = [
+        "s", "sa", "saf", "safa", "", "v", "vs", "vsc", "", "t", "te", "ter", "term", "", "g",
+        "gh", "gho", "zzz", "",
+    ];
+    let tk = Instant::now();
+    let k_iters = 5;
+    for _ in 0..k_iters {
+        for q in queries {
+            dispatch_event(mtm, Event::QueryChanged(q.to_string()));
+        }
+    }
+    let keystroke_us = tk.elapsed().as_secs_f64() * 1_000_000.0 / (k_iters * queries.len()) as f64;
+
+    // Measure real AppKit arrow navigation + render latency
+    dispatch_event(mtm, Event::QueryChanged(String::new()));
+    let ta = Instant::now();
+    let a_iters = 80;
+    for _ in 0..a_iters {
+        dispatch_event(mtm, Event::MoveDown);
+    }
+    let arrow_us = ta.elapsed().as_secs_f64() * 1_000_000.0 / a_iters as f64;
+
+    // Hide cleanly before exiting
+    dispatch_event(mtm, Event::Escape);
+
+    let rss_mb = current_rss_mb();
+
+    println!(
+        "BENCH app_ms={:.2} catalog_ms={:.2} ui_ms={:.2} startup_ms={:.2} warm_show_ms={:.3} keystroke_us={:.1} arrow_us={:.1} rss_mb={:.1} apps={}",
+        t_app.as_secs_f64() * 1000.0,
+        (t_catalog - t_app).as_secs_f64() * 1000.0,
+        (t_ui - t_catalog).as_secs_f64() * 1000.0,
+        t_cold_show.as_secs_f64() * 1000.0,
+        warm_show_ms,
+        keystroke_us,
+        arrow_us,
+        rss_mb,
+        app_count,
+    );
     Ok(())
 }

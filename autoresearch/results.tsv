@@ -1,0 +1,2 @@
+wave	commit	status	startup_ms	app_ms	ui_ms	warm_show_ms	keystroke_us	arrow_us	fuzzy_us	scan_ms	rss_mb	bin_kb	notes
+baseline	6a7035f	baseline	86.62	42.10	26.16	7.303	2363.4	2254.7	2.6	3.89	125.9	588.3	Initial baseline before autoresearch loop
