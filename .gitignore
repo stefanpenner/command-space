@@ -1,5 +1,6 @@
 target/
 dist/
+.cache/
 .DS_Store
 *.app/
 spec/states/

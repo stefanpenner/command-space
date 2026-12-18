@@ -1,4 +1,5 @@
 pub mod hotkey;
+pub mod sparkle;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -130,6 +131,12 @@ define_class!(
                 if let Some(chars) = event.charactersIgnoringModifiers() {
                     let key = chars.to_string().to_ascii_lowercase();
                     let shift = mods.contains(NSEventModifierFlags::Shift);
+                    if key == "u" && !shift {
+                        let mtm = MainThreadMarker::from(self);
+                        dispatch_event(mtm, Event::Escape);
+                        sparkle::check_for_updates(mtm);
+                        return objc2::runtime::Bool::YES;
+                    }
                     let action = match (key.as_str(), shift) {
                         ("a", false) => Some(sel!(selectAll:)),
                         ("c", false) => Some(sel!(copy:)),
@@ -1025,6 +1032,15 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
         spawn_icon_prewarmer(prewarm_list);
     }
     spawn_background_scanner(had_warm_cache, initial_snapshot);
+    // Start Sparkle 2 asynchronously after launch so startup latency stays untouched.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                sparkle::init_if_bundled(mtm);
+            }
+        });
+    });
 
     if log_timing {
         eprintln!(

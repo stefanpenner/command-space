@@ -10,7 +10,7 @@ LOG_PATH="$HOME/Library/Logs/command-space.log"
 HOTKEY="${1:-cmd+space}"
 UID_NUM="$(id -u)"
 
-"$ROOT_DIR/scripts/bundle.sh"
+"$ROOT_DIR/scripts/bundle.sh" --fetch-sparkle
 
 # Stop existing LaunchAgent if loaded
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
