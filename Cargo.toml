@@ -1,0 +1,50 @@
+[package]
+name = "command-space"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, TLA+-modeled fuzzy application launcher for macOS"
+
+[dependencies]
+nucleo-matcher = "0.3.1"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = [
+    "NSArray",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSURL",
+] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSResponder",
+    "NSScreen",
+    "NSText",
+    "NSTextField",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CATransaction"] }
+dispatch2 = "0.3.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
