@@ -5,3 +5,5 @@ wave2_small_icons	2757530	keep	82.20	41.12	20.70	4.223	247.3	36.4	2.6	1.50	81.4	
 wave3_calayer_ui	0b5ad63	keep	76.58	37.75	19.68	4.999	82.2	5.1	2.6	2.04	80.1	572.5	Pure CoreAnimation CALayer/CATextLayer rows (2 NSViews total) + raw CGImage icon cache (442x arrow, 29x keystroke vs baseline)
 wave4_bitmask_handoff	54ed8ef	keep	74.95	36.58	18.23	3.131	81.5	5.3	1.6	3.11	80.1	572.5	64-bit ASCII bitmask prefilter + direct previous_app handoff (-37% warm_show_ms, -38% fuzzy_us)
 wave5_on_empty_label_cache	d31a1fb	keep	75.48	34.52	17.30	2.898	74.5	4.9	1.0	1.39	80.3	588.7	O(N) empty-query ranking + cached NSString labels + pre-allocated empty NSString (1.0us fuzzy, 4.9us arrow, 74.5us keystroke)
+wave6_bitmap_downscale	57f1502	discard	121.38	57.48	32.95	8.095	166.8	5.1	1.2	1.77	75.6	589.3	DISCARDED: CGBitmapContext only saved 4.7MB RSS while regressing keystroke_us (74.5->166.8us)
+wave7_opt_level_3	57f1502	discard	76.94	39.69	18.07	3.207	105.8	4.7	0.8	2.41	80.3	653.2	DISCARDED: opt-level=3 added +65KB and regressed keystroke_us (74.5->105.8us) vs opt-level=s
