@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSControl,
@@ -460,14 +460,30 @@ impl Controller {
     fn warm_icon_batch(&mut self, apps: &[Arc<AppEntry>]) -> bool {
         let ws = NSWorkspace::sharedWorkspace();
         let mut added_any = false;
+        let px = ICON_SIZE * 2.0; // crisp @2x Retina (40x40 px)
         for app in apps {
             if self.icon_cache.contains_key(&app.id) {
                 continue;
             }
-            let path_str = NSString::from_str(&app.path.to_string_lossy());
-            let icon = ws.iconForFile(&path_str);
-            icon.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
-            self.icon_cache.insert(app.id.clone(), icon);
+            let small_icon = autoreleasepool(|_| {
+                let path_str = NSString::from_str(&app.path.to_string_lossy());
+                let raw = ws.iconForFile(&path_str);
+                let mut proposed = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(px, px));
+                let cg = unsafe {
+                    raw.CGImageForProposedRect_context_hints(&mut proposed, None, None)
+                };
+                if let Some(cg_img) = cg {
+                    NSImage::initWithCGImage_size(
+                        NSImage::alloc(),
+                        &cg_img,
+                        NSSize::new(ICON_SIZE, ICON_SIZE),
+                    )
+                } else {
+                    raw.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
+                    raw
+                }
+            });
+            self.icon_cache.insert(app.id.clone(), small_icon);
             added_any = true;
         }
         added_any

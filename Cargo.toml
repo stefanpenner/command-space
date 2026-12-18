@@ -9,6 +9,7 @@ nucleo-matcher = "0.3.1"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = [
     "NSArray",
+    "NSDictionary",
     "NSGeometry",
     "NSNotification",
     "NSObject",
@@ -19,13 +20,14 @@ objc2-foundation = { version = "0.3.2", features = [
 objc2-app-kit = { version = "0.3.2", features = [
     "NSAppearance",
     "NSApplication",
-    "NSButton",
     "NSColor",
     "NSControl",
     "NSEvent",
     "NSFont",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
+    "NSImageRep",
     "NSImageView",
     "NSMenu",
     "NSMenuItem",
@@ -40,7 +42,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes"] }
-objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CATransaction"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CATextLayer", "CATransaction"] }
 dispatch2 = "0.3.1"
 
 [profile.release]
