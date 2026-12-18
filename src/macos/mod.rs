@@ -18,7 +18,8 @@ use objc2_app_kit::{
     NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
     NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
     NSResponder, NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -352,20 +353,54 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
                 if !search_field.stringValue().is_empty() {
                     search_field.setStringValue(&empty_str);
                 }
-                let app = NSApplication::sharedApplication(mtm);
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
+                panel.setIgnoresMouseEvents(false);
+                panel.setAlphaValue(1.0);
                 panel.makeKeyAndOrderFront(None);
-                let _ = panel.makeFirstResponder(Some(&search_field));
+                let app = NSApplication::sharedApplication(mtm);
+                app.activate();
+                if search_field.currentEditor().is_none() {
+                    let _ = panel.makeFirstResponder(Some(&search_field));
+                }
+                // Safety fallback: if cooperative activation didn't grant key focus
+                // (e.g., over a stubborn fullscreen app), force-activate on the next tick.
+                let expected_epoch = show_epoch;
+                DispatchQueue::main().exec_async(move || {
+                    let Some(mtm) = MainThreadMarker::new() else {
+                        return;
+                    };
+                    let needs_force = CONTROLLER.with(|cell| {
+                        let Ok(borrow) = cell.try_borrow() else {
+                            return None;
+                        };
+                        let ctrl = borrow.as_ref()?;
+                        if ctrl.active_show_epoch == expected_epoch
+                            && ctrl.machine.panel() == crate::core::PanelVisibility::Visible
+                            && !ctrl.panel.isKeyWindow()
+                        {
+                            Some((ctrl.panel.clone(), ctrl.search_field.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((panel, search_field)) = needs_force {
+                        let app = NSApplication::sharedApplication(mtm);
+                        #[allow(deprecated)]
+                        app.activateIgnoringOtherApps(true);
+                        panel.makeKeyAndOrderFront(None);
+                        if search_field.currentEditor().is_none() {
+                            let _ = panel.makeFirstResponder(Some(&search_field));
+                        }
+                    }
+                });
             }
         }
         Effect::HidePanel {
             restore_previous_app,
         } => {
-            let (panel, prev_app) = CONTROLLER.with(|cell| {
+            let (panel, search_field, empty_str, prev_app) = CONTROLLER.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(ctrl) = borrow.as_mut() else {
-                    return (None, None);
+                    return (None, None, None, None);
                 };
                 let prev = if restore_previous_app {
                     ctrl.previous_app.take()
@@ -373,12 +408,27 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
                     ctrl.previous_app = None;
                     None
                 };
-                (Some(ctrl.panel.clone()), prev)
+                (
+                    Some(ctrl.panel.clone()),
+                    Some(ctrl.search_field.clone()),
+                    Some(ctrl.empty_str.clone()),
+                    prev,
+                )
             });
             if let Some(panel) = panel {
-                panel.orderOut(None);
+                // Keep WindowServer backing surface warm at alpha=0 + mouse-passthrough
+                // so the next Cmd+Space doesn't rebuild the window surface.
+                panel.setAlphaValue(0.0);
+                panel.setIgnoresMouseEvents(true);
                 if let Some(prev) = prev_app {
                     let _ = prev.activateWithOptions(NSApplicationActivationOptions::empty());
+                } else if restore_previous_app {
+                    panel.orderOut(None);
+                }
+                if let (Some(sf), Some(empty)) = (search_field, empty_str) {
+                    if !sf.stringValue().is_empty() {
+                        sf.setStringValue(&empty);
+                    }
                 }
             }
         }
@@ -862,6 +912,7 @@ fn build_controller(
         panel.setAppearance(Some(&dark));
     }
     panel.setLevel(NSFloatingWindowLevel);
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
@@ -871,6 +922,7 @@ fn build_controller(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));

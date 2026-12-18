@@ -38,11 +38,11 @@ Measured on Apple Silicon (212 installed apps, median of 5 runs):
 | Metric | Latency / Size |
 |---|---:|
 | Fuzzy search (212 apps) | **1.0 µs** |
-| Arrow navigation + render | **4.9 µs** |
-| Keystroke + full UI render | **74.5 µs** |
-| Hotkey open (warm) | **2.9 ms** |
+| Arrow navigation + render | **4.6 µs** |
+| Keystroke + full UI render | **~75 µs** |
+| Hotkey open (warm) | **0.27 ms** |
 | Live `/Applications` scan | **1.4 ms** |
-| Cold process startup | **75.5 ms** |
+| Cold process startup | **74.8 ms** |
 | Native binary size | **588 KB** |
 
 ## Install
