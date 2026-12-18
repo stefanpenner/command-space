@@ -13,7 +13,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSColor, NSControl,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
     NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSImage, NSImageScaling,
     NSImageView, NSMenu, NSMenuItem, NSPanel, NSResponder, NSScreen, NSTextAlignment, NSTextField,
@@ -55,7 +55,7 @@ fn white(a: f64) -> Retained<NSColor> {
 }
 
 // ---------------------------------------------------------------------------
-// Custom borderless NSPanel subclass that can become key window
+// Custom borderless NSPanel subclass that can become key window + hit-test rows
 // ---------------------------------------------------------------------------
 
 define_class!(
@@ -79,6 +79,32 @@ define_class!(
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
             dispatch_event(mtm, Event::Escape);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let pt = event.locationInWindow();
+            let clicked_idx = CONTROLLER.with(|cell| {
+                let borrow = cell.try_borrow().ok()?;
+                let ctrl = borrow.as_ref()?;
+                let list_top = ctrl.last_height - HEADER_HEIGHT - DIVIDER_HEIGHT - LIST_PADDING;
+                if pt.y > list_top || pt.y < LIST_PADDING {
+                    return None;
+                }
+                let row_idx = ((list_top - pt.y) / ROW_STRIDE).floor() as usize;
+                let total_visible = ctrl.machine.results().len().min(MAX_VISIBLE_ROWS);
+                if row_idx < total_visible {
+                    Some(ctrl.scroll_offset + row_idx)
+                } else {
+                    None
+                }
+            });
+            if let Some(abs_idx) = clicked_idx {
+                let mtm = MainThreadMarker::from(self);
+                dispatch_event(mtm, Event::SelectAndConfirm(abs_idx));
+                return;
+            }
+            unsafe { objc2::msg_send![super(self), mouseDown: event] }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -120,7 +146,7 @@ define_class!(
 );
 
 // ---------------------------------------------------------------------------
-// Combined window + text field + row click delegate
+// Combined window + text field delegate
 // ---------------------------------------------------------------------------
 
 define_class!(
@@ -192,60 +218,13 @@ define_class!(
     }
 
     unsafe impl NSTextFieldDelegate for LauncherDelegate {}
-
-    impl LauncherDelegate {
-        #[unsafe(method(rowClicked:))]
-        fn row_clicked(&self, sender: &NSButton) {
-            let mtm = MainThreadMarker::from(self);
-            let row_idx = sender.tag();
-            if row_idx < 0 {
-                return;
-            }
-            let abs_idx = CONTROLLER.with(|cell| {
-                cell.try_borrow()
-                    .ok()?
-                    .as_ref()
-                    .map(|c| c.scroll_offset + (row_idx as usize))
-            });
-            if let Some(idx) = abs_idx {
-                dispatch_event(mtm, Event::SelectAndConfirm(idx));
-            }
-        }
-    }
 );
-
-/// Pre-allocated palette objects so `render()` performs zero color allocations.
-struct ThemePalette {
-    sel_bg: Retained<NSColor>,
-    sel_border: Retained<NSColor>,
-    clear_bg: Retained<NSColor>,
-    title_selected: Retained<NSColor>,
-    title_normal: Retained<NSColor>,
-    sub_selected: Retained<NSColor>,
-    sub_normal: Retained<NSColor>,
-}
-
-impl ThemePalette {
-    fn starlift() -> Self {
-        Self {
-            sel_bg: white(0.055),
-            sel_border: white(0.08),
-            clear_bg: NSColor::clearColor(),
-            title_selected: rgb(244, 244, 246, 1.0), // StarLift --fg
-            title_normal: rgb(196, 200, 212, 1.0),
-            sub_selected: rgb(161, 164, 178, 1.0), // StarLift --muted
-            sub_normal: rgb(113, 117, 132, 0.72),  // StarLift --dim
-        }
-    }
-}
 
 struct RowWidgets {
     container: Retained<NSView>,
-    accent_bar: Retained<NSView>,
     icon: Retained<NSImageView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
-    button: Retained<NSButton>,
     // Cached state for minimal-diff rendering
     displayed_id: Option<String>,
     displayed_has_icon: bool,
@@ -257,13 +236,15 @@ struct RowWidgets {
 struct Controller {
     machine: LauncherMachine,
     frecency_path: Option<PathBuf>,
-    palette: ThemePalette,
     panel: Retained<LauncherPanel>,
     root_view: Retained<NSView>,
     header_bg: Retained<NSView>,
     top_sheen: Retained<NSView>,
     search_field: Retained<NSTextField>,
     divider: Retained<NSView>,
+    selection_pill: Retained<NSView>,
+    selection_pill_visible: bool,
+    selection_pill_y: f64,
     rows: Vec<RowWidgets>,
     _delegate: Retained<LauncherDelegate>,
     _hotkey: Option<HotkeyHandle>,
@@ -339,8 +320,10 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
                 Some((ctrl.panel.clone(), ctrl.search_field.clone()))
             });
             if let Some((panel, search_field)) = handles {
-                let empty = NSString::from_str("");
-                search_field.setStringValue(&empty);
+                if !search_field.stringValue().is_empty() {
+                    let empty = NSString::from_str("");
+                    search_field.setStringValue(&empty);
+                }
                 let app = NSApplication::sharedApplication(mtm);
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
@@ -491,8 +474,6 @@ impl Controller {
     }
 
     fn render(&mut self, _mtm: MainThreadMarker) {
-        // Disable Core Animation's 250ms implicit transitions so every keystroke
-        // and arrow movement snaps cleanly in a single frame.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
 
@@ -551,23 +532,14 @@ impl Controller {
         }
 
         let selected = self.machine.selected_idx();
-
-        // Cheap Arc clones for visible slice (at most 8 items).
-        let visible_apps: Vec<(usize, Arc<AppEntry>)> = (0..visible_count)
-            .filter_map(|i| {
-                let abs = self.scroll_offset + i;
-                self.machine
-                    .results()
-                    .get(abs)
-                    .map(|r| (abs, Arc::clone(&r.app)))
-            })
-            .collect();
-
+        let mut selected_row_y: Option<f64> = None;
         let mut missing_icons: Vec<Arc<AppEntry>> = Vec::new();
 
         for i in 0..MAX_VISIBLE_ROWS {
-            if let Some((abs_idx, app)) = visible_apps.get(i) {
-                let is_selected = selected == Some(*abs_idx);
+            let abs_idx = self.scroll_offset + i;
+            if i < visible_count {
+                let app = &self.machine.results()[abs_idx].app;
+                let is_selected = selected == Some(abs_idx);
                 let row_top = height
                     - HEADER_HEIGHT
                     - DIVIDER_HEIGHT
@@ -575,19 +547,22 @@ impl Controller {
                     - (i as f64) * ROW_STRIDE;
                 let row_y = row_top - ROW_HEIGHT;
 
+                if is_selected {
+                    selected_row_y = Some(row_y);
+                }
+
                 let needs_content = self.rows[i].displayed_id.as_deref() != Some(app.id.as_str());
-                let cached_icon = self.icon_cache.get(&app.id).cloned();
-                let needs_icon = needs_content || (!self.rows[i].displayed_has_icon && cached_icon.is_some());
+                let cached_icon = self.icon_cache.get(&app.id);
+                let needs_icon =
+                    needs_content || (!self.rows[i].displayed_has_icon && cached_icon.is_some());
                 let needs_vis = !self.rows[i].displayed_visible;
                 let needs_frame = (self.rows[i].displayed_y - row_y).abs() > 0.01;
-                let needs_sel =
-                    needs_vis || self.rows[i].displayed_selected != is_selected;
+                let needs_sel = needs_vis || self.rows[i].displayed_selected != is_selected;
 
                 if cached_icon.is_none() {
                     missing_icons.push(Arc::clone(app));
                 }
 
-                let palette = &self.palette;
                 let row = &mut self.rows[i];
 
                 if needs_vis {
@@ -596,15 +571,12 @@ impl Controller {
                 }
 
                 if needs_frame {
-                    row.container.setFrame(NSRect::new(
-                        NSPoint::new(8.0, row_y),
-                        NSSize::new(PANEL_WIDTH - 16.0, ROW_HEIGHT),
-                    ));
+                    row.container.setFrameOrigin(NSPoint::new(8.0, row_y));
                     row.displayed_y = row_y;
                 }
 
                 if needs_icon {
-                    row.icon.setImage(cached_icon.as_deref());
+                    row.icon.setImage(cached_icon.map(|img| &**img));
                     row.displayed_has_icon = cached_icon.is_some();
                 }
 
@@ -613,33 +585,14 @@ impl Controller {
                     row.title.setStringValue(&title_str);
                     let sub_str = NSString::from_str(&app.subtitle);
                     row.subtitle.setStringValue(&sub_str);
-                    row.button.setTag(i as isize);
                     row.displayed_id = Some(app.id.clone());
                 }
 
                 if needs_sel {
-                    row.accent_bar.setHidden(!is_selected);
+                    // Pure GPU-composited opacity change: zero CoreText CPU re-rasterization.
                     if let Some(layer) = row.container.layer() {
-                        if is_selected {
-                            layer.setBackgroundColor(Some(&palette.sel_bg.CGColor()));
-                            layer.setBorderWidth(0.5);
-                            layer.setBorderColor(Some(&palette.sel_border.CGColor()));
-                        } else {
-                            layer.setBackgroundColor(Some(&palette.clear_bg.CGColor()));
-                            layer.setBorderWidth(0.0);
-                            layer.setBorderColor(None);
-                        }
+                        layer.setOpacity(if is_selected { 1.0 } else { 0.74 });
                     }
-                    row.title.setTextColor(Some(if is_selected {
-                        &palette.title_selected
-                    } else {
-                        &palette.title_normal
-                    }));
-                    row.subtitle.setTextColor(Some(if is_selected {
-                        &palette.sub_selected
-                    } else {
-                        &palette.sub_normal
-                    }));
                     row.displayed_selected = is_selected;
                 }
             } else if self.rows[i].displayed_visible {
@@ -652,9 +605,28 @@ impl Controller {
             }
         }
 
+        // Move the single shared selection pill (with amber accent bar) in O(1).
+        match selected_row_y {
+            Some(y) => {
+                if !self.selection_pill_visible {
+                    self.selection_pill.setHidden(false);
+                    self.selection_pill_visible = true;
+                }
+                if (self.selection_pill_y - y).abs() > 0.01 {
+                    self.selection_pill.setFrameOrigin(NSPoint::new(8.0, y));
+                    self.selection_pill_y = y;
+                }
+            }
+            None => {
+                if self.selection_pill_visible {
+                    self.selection_pill.setHidden(true);
+                    self.selection_pill_visible = false;
+                }
+            }
+        }
+
         CATransaction::commit();
 
-        // Schedule any uncached visible icons for the next runloop turn so first paint never stalls.
         if !missing_icons.is_empty() {
             DispatchQueue::main().exec_async(move || {
                 let Some(mtm) = MainThreadMarker::new() else {
@@ -674,11 +646,8 @@ impl Controller {
     }
 }
 
-/// Progressively pre-warms all `.app` icons into RAM right after startup
-/// (12 icons every 12ms) so every subsequent keystroke has zero disk I/O.
 fn spawn_icon_prewarmer(apps: Vec<Arc<AppEntry>>) {
     std::thread::spawn(move || {
-        // Yield briefly so the initial frame renders and visible icons load first.
         std::thread::sleep(Duration::from_millis(25));
         for chunk in apps.chunks(12) {
             let batch: Vec<Arc<AppEntry>> = chunk.to_vec();
@@ -700,8 +669,6 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
     std::thread::spawn(move || {
         let cache_path = default_catalog_cache_path();
 
-        // Always perform a fresh scan in the background right after startup if we
-        // booted from the warm cache (or had no cache yet) so startup never blocks on disk.
         let fresh = scan_applications();
         let changed = !had_warm_cache
             || fresh.len() != initial_snapshot.len()
@@ -752,11 +719,11 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
 
 fn build_row(
     mtm: MainThreadMarker,
-    idx: usize,
-    delegate: &LauncherDelegate,
-    palette: &ThemePalette,
     title_font: &NSFont,
     sub_font: &NSFont,
+    title_color: &NSColor,
+    sub_color: &NSColor,
+    empty: &NSString,
 ) -> RowWidgets {
     let row_w = PANEL_WIDTH - 16.0;
     let container = NSView::initWithFrame(
@@ -764,26 +731,7 @@ fn build_row(
         NSRect::new(NSPoint::new(8.0, 0.0), NSSize::new(row_w, ROW_HEIGHT)),
     );
     container.setWantsLayer(true);
-    if let Some(layer) = container.layer() {
-        layer.setCornerRadius(7.0);
-        layer.setMasksToBounds(true);
-    }
     container.setHidden(true);
-
-    let accent_bar = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(
-            NSPoint::new(4.0, (ROW_HEIGHT - 16.0) / 2.0),
-            NSSize::new(2.5, 16.0),
-        ),
-    );
-    accent_bar.setWantsLayer(true);
-    if let Some(layer) = accent_bar.layer() {
-        layer.setBackgroundColor(Some(&rgb(240, 185, 91, 0.92).CGColor()));
-        layer.setCornerRadius(1.25);
-    }
-    accent_bar.setHidden(true);
-    container.addSubview(&accent_bar);
 
     let icon_y = (ROW_HEIGHT - ICON_SIZE) / 2.0;
     let icon = NSImageView::initWithFrame(
@@ -793,49 +741,32 @@ fn build_row(
     icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     container.addSubview(&icon);
 
-    let empty = NSString::from_str("");
-    let title = NSTextField::labelWithString(&empty, mtm);
+    let title = NSTextField::labelWithString(empty, mtm);
     title.setFrame(NSRect::new(
         NSPoint::new(44.0, 9.0),
         NSSize::new(row_w - 220.0, 19.0),
     ));
     title.setFont(Some(title_font));
-    title.setTextColor(Some(&palette.title_normal));
+    title.setTextColor(Some(title_color));
     title.setMaximumNumberOfLines(1);
     container.addSubview(&title);
 
-    let subtitle = NSTextField::labelWithString(&empty, mtm);
+    let subtitle = NSTextField::labelWithString(empty, mtm);
     subtitle.setFrame(NSRect::new(
         NSPoint::new(row_w - 170.0, 11.0),
         NSSize::new(158.0, 15.0),
     ));
     subtitle.setFont(Some(sub_font));
-    subtitle.setTextColor(Some(&palette.sub_normal));
+    subtitle.setTextColor(Some(sub_color));
     subtitle.setAlignment(NSTextAlignment::Right);
     subtitle.setMaximumNumberOfLines(1);
     container.addSubview(&subtitle);
 
-    let button = NSButton::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(row_w, ROW_HEIGHT)),
-    );
-    button.setTitle(&empty);
-    button.setBordered(false);
-    button.setTransparent(true);
-    button.setTag(idx as isize);
-    unsafe {
-        button.setTarget(Some(delegate));
-        button.setAction(Some(sel!(rowClicked:)));
-    }
-    container.addSubview(&button);
-
     RowWidgets {
         container,
-        accent_bar,
         icon,
         title,
         subtitle,
-        button,
         displayed_id: None,
         displayed_has_icon: false,
         displayed_selected: false,
@@ -844,36 +775,13 @@ fn build_row(
     }
 }
 
-pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Result<(), String> {
-    let t0 = Instant::now();
-    let mtm = MainThreadMarker::new().ok_or("command-space must run on the main thread")?;
-
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let t_app = t0.elapsed();
-
-    let hotkey = register_global_hotkey(preset, on_hotkey_pressed)?;
-    let t_hotkey = t0.elapsed();
-
-    let frecency_path = default_frecency_path();
-    let frecency = frecency_path
-        .as_deref()
-        .map(load_frecency)
-        .unwrap_or_default();
-
-    // Load warm catalog cache (~0.1ms) instead of walking /Applications on the main thread.
-    let cache_path = default_catalog_cache_path();
-    let (initial_apps, had_warm_cache) = match cache_path.as_deref().and_then(load_catalog_cache) {
-        Some(cached) => (cached, true),
-        None => (Vec::new(), false),
-    };
-    let app_count = initial_apps.len();
-    let initial_snapshot = initial_apps.clone();
-    let machine = LauncherMachine::new(initial_apps, 1, frecency);
-    let prewarm_list: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
-    let t_catalog = t0.elapsed();
-
-    let palette = ThemePalette::starlift();
+fn build_controller(
+    mtm: MainThreadMarker,
+    machine: LauncherMachine,
+    frecency_path: Option<PathBuf>,
+    hotkey: Option<HotkeyHandle>,
+    app_count: usize,
+) -> Controller {
     let delegate: Retained<LauncherDelegate> =
         unsafe { objc2::msg_send![mtm.alloc::<LauncherDelegate>(), init] };
 
@@ -945,6 +853,9 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     }
     root_view.addSubview(&top_sheen);
 
+    let fg = rgb(244, 244, 246, 1.0); // StarLift --fg
+    let sub_color = rgb(161, 164, 178, 0.9); // StarLift --muted
+
     let search_field = NSTextField::initWithFrame(
         mtm.alloc(),
         NSRect::new(NSPoint::new(18.0, 14.0), NSSize::new(PANEL_WIDTH - 36.0, 25.0)),
@@ -954,7 +865,7 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     search_field.setDrawsBackground(false);
     search_field.setFocusRingType(NSFocusRingType::None);
     search_field.setFont(Some(&NSFont::systemFontOfSize(17.0)));
-    search_field.setTextColor(Some(&rgb(244, 244, 246, 1.0)));
+    search_field.setTextColor(Some(&fg));
     search_field.setPlaceholderString(Some(&NSString::from_str("Open…")));
     unsafe {
         search_field.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -972,44 +883,108 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     divider.setHidden(true);
     root_view.addSubview(&divider);
 
+    // Single shared floating selection pill + StarLift amber accent bar (placed behind rows).
+    let row_w = PANEL_WIDTH - 16.0;
+    let selection_pill = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(8.0, 0.0), NSSize::new(row_w, ROW_HEIGHT)),
+    );
+    selection_pill.setWantsLayer(true);
+    if let Some(layer) = selection_pill.layer() {
+        layer.setBackgroundColor(Some(&white(0.055).CGColor()));
+        layer.setCornerRadius(7.0);
+        layer.setMasksToBounds(true);
+        layer.setBorderWidth(0.5);
+        layer.setBorderColor(Some(&white(0.08).CGColor()));
+    }
+    let accent_bar = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(
+            NSPoint::new(4.0, (ROW_HEIGHT - 16.0) / 2.0),
+            NSSize::new(2.5, 16.0),
+        ),
+    );
+    accent_bar.setWantsLayer(true);
+    if let Some(layer) = accent_bar.layer() {
+        layer.setBackgroundColor(Some(&rgb(240, 185, 91, 0.92).CGColor()));
+        layer.setCornerRadius(1.25);
+    }
+    selection_pill.addSubview(&accent_bar);
+    selection_pill.setHidden(true);
+    root_view.addSubview(&selection_pill);
+
     let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
     let sub_font =
         NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
+    let empty = NSString::from_str("");
 
     let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
-    for i in 0..MAX_VISIBLE_ROWS {
-        let row = build_row(mtm, i, &delegate, &palette, &title_font, &sub_font);
+    for _ in 0..MAX_VISIBLE_ROWS {
+        let row = build_row(mtm, &title_font, &sub_font, &fg, &sub_color, &empty);
         root_view.addSubview(&row.container);
         rows.push(row);
     }
 
     panel.setContentView(Some(&root_view));
 
-    CONTROLLER.with(|cell| {
-        *cell.borrow_mut() = Some(Controller {
-            machine,
-            frecency_path,
-            palette,
-            panel,
-            root_view,
-            header_bg,
-            top_sheen,
-            search_field,
-            divider,
-            rows,
-            _delegate: delegate,
-            _hotkey: Some(hotkey),
-            icon_cache: HashMap::with_capacity(app_count),
-            active_show_epoch: 0,
-            scroll_offset: 0,
-            anchor_top_y: 700.0,
-            anchor_x: 400.0,
-            last_anchor_x: -1.0,
-            last_anchor_top_y: -1.0,
-            last_height: -1.0,
-        });
-    });
+    Controller {
+        machine,
+        frecency_path,
+        panel,
+        root_view,
+        header_bg,
+        top_sheen,
+        search_field,
+        divider,
+        selection_pill,
+        selection_pill_visible: false,
+        selection_pill_y: -1.0,
+        rows,
+        _delegate: delegate,
+        _hotkey: hotkey,
+        icon_cache: HashMap::with_capacity(app_count),
+        active_show_epoch: 0,
+        scroll_offset: 0,
+        anchor_top_y: 700.0,
+        anchor_x: 400.0,
+        last_anchor_x: -1.0,
+        last_anchor_top_y: -1.0,
+        last_height: -1.0,
+    }
+}
 
+pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Result<(), String> {
+    let t0 = Instant::now();
+    let mtm = MainThreadMarker::new().ok_or("command-space must run on the main thread")?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let t_app = t0.elapsed();
+
+    let hotkey = register_global_hotkey(preset, on_hotkey_pressed)?;
+    let t_hotkey = t0.elapsed();
+
+    let frecency_path = default_frecency_path();
+    let frecency = frecency_path
+        .as_deref()
+        .map(load_frecency)
+        .unwrap_or_default();
+
+    let cache_path = default_catalog_cache_path();
+    let (initial_apps, had_warm_cache) = match cache_path.as_deref().and_then(load_catalog_cache) {
+        Some(cached) => (cached, true),
+        None => (Vec::new(), false),
+    };
+    let app_count = initial_apps.len();
+    let initial_snapshot = initial_apps.clone();
+    let machine = LauncherMachine::new(initial_apps, 1, frecency);
+    let prewarm_list: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
+    let t_catalog = t0.elapsed();
+
+    let controller = build_controller(mtm, machine, frecency_path, Some(hotkey), app_count);
+    CONTROLLER.with(|cell| {
+        *cell.borrow_mut() = Some(controller);
+    });
     let t_ui = t0.elapsed();
 
     if open_immediately {
@@ -1017,8 +992,6 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     }
     let t_show = t0.elapsed();
 
-    // Defer non-critical startup work (Edit menu, icon prewarm, background scan)
-    // until after the first frame is already on screen.
     install_edit_menu(mtm, &app);
     if !prewarm_list.is_empty() {
         spawn_icon_prewarmer(prewarm_list);
@@ -1040,7 +1013,11 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     eprintln!(
         "command-space ready — {} apps ({}) | hotkey: {}",
         app_count,
-        if had_warm_cache { "warm cache" } else { "scanning..." },
+        if had_warm_cache {
+            "warm cache"
+        } else {
+            "scanning..."
+        },
         preset.label()
     );
 
@@ -1093,157 +1070,21 @@ pub fn run_bench() -> Result<(), String> {
     let all_apps: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
     let t_catalog = t0.elapsed();
 
-    let palette = ThemePalette::starlift();
-    let delegate: Retained<LauncherDelegate> =
-        unsafe { objc2::msg_send![mtm.alloc::<LauncherDelegate>(), init] };
-
-    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-    let initial_rect = NSRect::new(
-        NSPoint::new(400.0, 600.0),
-        NSSize::new(PANEL_WIDTH, HEADER_HEIGHT),
-    );
-    let panel: Retained<LauncherPanel> = unsafe {
-        objc2::msg_send![
-            mtm.alloc::<LauncherPanel>(),
-            initWithContentRect: initial_rect,
-            styleMask: style,
-            backing: NSBackingStoreType::Buffered,
-            defer: false,
-        ]
-    };
-
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        panel.setAppearance(Some(&dark));
-    }
-    panel.setLevel(NSFloatingWindowLevel);
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.setHasShadow(true);
-    panel.setMovableByWindowBackground(false);
-    panel.setHidesOnDeactivate(false);
-    panel.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::IgnoresCycle,
-    );
-    panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-
-    let root_view = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
-    );
-    root_view.setWantsLayer(true);
-    if let Some(layer) = root_view.layer() {
-        layer.setBackgroundColor(Some(&rgb(10, 11, 15, 0.985).CGColor()));
-        layer.setCornerRadius(CORNER_RADIUS);
-        layer.setMasksToBounds(true);
-        layer.setBorderWidth(0.5);
-        layer.setBorderColor(Some(&white(0.09).CGColor()));
-    }
-
-    let header_bg = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, HEADER_HEIGHT)),
-    );
-    header_bg.setWantsLayer(true);
-    if let Some(layer) = header_bg.layer() {
-        layer.setBackgroundColor(Some(&rgb(5, 6, 9, 1.0).CGColor()));
-    }
-    root_view.addSubview(&header_bg);
-
-    let top_sheen = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(
-            NSPoint::new(CORNER_RADIUS, HEADER_HEIGHT - 1.0),
-            NSSize::new(PANEL_WIDTH - CORNER_RADIUS * 2.0, 0.5),
-        ),
-    );
-    top_sheen.setWantsLayer(true);
-    if let Some(layer) = top_sheen.layer() {
-        layer.setBackgroundColor(Some(&white(0.065).CGColor()));
-    }
-    root_view.addSubview(&top_sheen);
-
-    let search_field = NSTextField::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(18.0, 14.0), NSSize::new(PANEL_WIDTH - 36.0, 25.0)),
-    );
-    search_field.setBezeled(false);
-    search_field.setBordered(false);
-    search_field.setDrawsBackground(false);
-    search_field.setFocusRingType(NSFocusRingType::None);
-    search_field.setFont(Some(&NSFont::systemFontOfSize(17.0)));
-    search_field.setTextColor(Some(&rgb(244, 244, 246, 1.0)));
-    search_field.setPlaceholderString(Some(&NSString::from_str("Open…")));
-    unsafe {
-        search_field.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    }
-    root_view.addSubview(&search_field);
-
-    let divider = NSView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, DIVIDER_HEIGHT)),
-    );
-    divider.setWantsLayer(true);
-    if let Some(layer) = divider.layer() {
-        layer.setBackgroundColor(Some(&white(0.08).CGColor()));
-    }
-    divider.setHidden(true);
-    root_view.addSubview(&divider);
-
-    let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
-    let sub_font =
-        NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
-
-    let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
-    for i in 0..MAX_VISIBLE_ROWS {
-        let row = build_row(mtm, i, &delegate, &palette, &title_font, &sub_font);
-        root_view.addSubview(&row.container);
-        rows.push(row);
-    }
-
-    panel.setContentView(Some(&root_view));
-
+    let controller = build_controller(mtm, machine, frecency_path, None, app_count);
     CONTROLLER.with(|cell| {
-        *cell.borrow_mut() = Some(Controller {
-            machine,
-            frecency_path,
-            palette,
-            panel,
-            root_view,
-            header_bg,
-            top_sheen,
-            search_field,
-            divider,
-            rows,
-            _delegate: delegate,
-            _hotkey: None,
-            icon_cache: HashMap::with_capacity(app_count),
-            active_show_epoch: 0,
-            scroll_offset: 0,
-            anchor_top_y: 700.0,
-            anchor_x: 400.0,
-            last_anchor_x: -1.0,
-            last_anchor_top_y: -1.0,
-            last_height: -1.0,
-        });
+        *cell.borrow_mut() = Some(controller);
     });
-
     let t_ui = t0.elapsed();
 
-    // First cold show
     dispatch_event(mtm, Event::HotkeyPressed);
     let t_cold_show = t0.elapsed();
 
-    // Pre-warm icons like steady-state resident daemon
     CONTROLLER.with(|cell| {
         if let Some(ctrl) = cell.borrow_mut().as_mut() {
             let _ = ctrl.warm_icon_batch(&all_apps);
         }
     });
 
-    // Measure warm toggle off + warm toggle on (10 cycles)
     let mut warm_show_samples_us = Vec::with_capacity(10);
     for _ in 0..10 {
         dispatch_event(mtm, Event::Escape);
@@ -1254,7 +1095,6 @@ pub fn run_bench() -> Result<(), String> {
     warm_show_samples_us.sort_by(|a, b| a.total_cmp(b));
     let warm_show_ms = warm_show_samples_us[warm_show_samples_us.len() / 2] / 1000.0;
 
-    // Measure real AppKit keystroke + render latency
     let queries = [
         "s", "sa", "saf", "safa", "", "v", "vs", "vsc", "", "t", "te", "ter", "term", "", "g",
         "gh", "gho", "zzz", "",
@@ -1268,7 +1108,6 @@ pub fn run_bench() -> Result<(), String> {
     }
     let keystroke_us = tk.elapsed().as_secs_f64() * 1_000_000.0 / (k_iters * queries.len()) as f64;
 
-    // Measure real AppKit arrow navigation + render latency
     dispatch_event(mtm, Event::QueryChanged(String::new()));
     let ta = Instant::now();
     let a_iters = 80;
@@ -1277,9 +1116,7 @@ pub fn run_bench() -> Result<(), String> {
     }
     let arrow_us = ta.elapsed().as_secs_f64() * 1_000_000.0 / a_iters as f64;
 
-    // Hide cleanly before exiting
     dispatch_event(mtm, Event::Escape);
-
     let rss_mb = current_rss_mb();
 
     println!(
