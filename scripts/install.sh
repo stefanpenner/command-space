@@ -10,7 +10,16 @@ LOG_PATH="$HOME/Library/Logs/command-space.log"
 HOTKEY="${1:-cmd+space}"
 UID_NUM="$(id -u)"
 
-"$ROOT_DIR/scripts/bundle.sh" --fetch-sparkle
+SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
+BUNDLE_ARGS=(--fetch-sparkle --sparkle-version "$SPARKLE_VERSION")
+GEN_KEYS="$ROOT_DIR/.cache/sparkle/Sparkle-$SPARKLE_VERSION/bin/generate_keys"
+if [[ -z "${SPARKLE_PUBLIC_ED_KEY:-}" && -x "$GEN_KEYS" ]]; then
+    PUB_KEY="$("$GEN_KEYS" -p 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$PUB_KEY" ]]; then
+        BUNDLE_ARGS+=(--ed-key "$PUB_KEY")
+    fi
+fi
+"$ROOT_DIR/scripts/bundle.sh" "${BUNDLE_ARGS[@]}"
 
 # Stop existing LaunchAgent if loaded
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true

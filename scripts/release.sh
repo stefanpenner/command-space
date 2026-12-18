@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build, Sparkle-sign, tag, and publish a GitHub Release locally from macOS.
+#
+# Usage:
+#   scripts/release.sh <version> [--build-number <n>] [--sign <identity>]
+#
+# Example:
+#   scripts/release.sh 0.1.0
+#   scripts/release.sh v0.2.0 --build-number 2
+#
+# Prerequisites (one-time):
+#   1. Run `./scripts/bundle.sh --fetch-sparkle`
+#   2. Generate your Sparkle Ed25519 key in macOS Keychain:
+#        ./.cache/sparkle/Sparkle-2.7.0/bin/generate_keys
+
+if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+    sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+fi
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RAW_VER="$1"
+shift
+
+VERSION="${RAW_VER#v}"
+TAG="v${VERSION}"
+BUILD_NUMBER=""
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-number) BUILD_NUMBER="$2"; shift 2 ;;
+        --sign) SIGN_IDENTITY="$2"; shift 2 ;;
+        --sparkle-version) SPARKLE_VERSION="$2"; shift 2 ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$BUILD_NUMBER" ]]; then
+    # Default monotonic build number: git commit count
+    BUILD_NUMBER="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+fi
+
+if ! command -v gh >/dev/null 2>&1; then
+    echo "error: GitHub CLI (gh) is required" >&2
+    exit 1
+fi
+
+REPO_SLUG="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+
+# Ensure Sparkle tools are cached
+SPARKLE_BIN="$ROOT_DIR/.cache/sparkle/Sparkle-$SPARKLE_VERSION/bin"
+if [[ ! -x "$SPARKLE_BIN/generate_keys" ]]; then
+    "$ROOT_DIR/scripts/bundle.sh" --fetch-sparkle >/dev/null
+fi
+
+# Read public Ed25519 key from macOS Keychain (never leaves your machine)
+PUB_KEY="$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -z "$PUB_KEY" ]]; then
+    echo "error: no Sparkle Ed25519 key found in macOS Keychain." >&2
+    echo "Run this once to generate one:" >&2
+    echo "  $SPARKLE_BIN/generate_keys" >&2
+    exit 1
+fi
+
+echo "==> Running release tests..."
+cargo test --release --manifest-path "$ROOT_DIR/Cargo.toml"
+
+FEED_URL="https://github.com/${REPO_SLUG}/releases/latest/download/appcast.xml"
+DOWNLOAD_PREFIX="https://github.com/${REPO_SLUG}/releases/download/${TAG}/"
+RELEASE_LINK="https://github.com/${REPO_SLUG}/releases/tag/${TAG}"
+
+echo "==> Building CommandSpace $TAG (build $BUILD_NUMBER) with Sparkle 2..."
+"$ROOT_DIR/scripts/bundle.sh" \
+    --fetch-sparkle \
+    --sparkle-version "$SPARKLE_VERSION" \
+    --version "$VERSION" \
+    --build-number "$BUILD_NUMBER" \
+    --feed-url "$FEED_URL" \
+    --ed-key "$PUB_KEY" \
+    --sign "$SIGN_IDENTITY" \
+    --zip \
+    --dmg
+
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/commandspace-appcast.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+cp "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" "$STAGE/"
+
+echo "==> Signing Sparkle appcast.xml from macOS Keychain..."
+"$ROOT_DIR/scripts/generate-appcast.sh" \
+    --dir "$STAGE" \
+    --download-prefix "$DOWNLOAD_PREFIX" \
+    --link "$RELEASE_LINK" \
+    --sparkle-version "$SPARKLE_VERSION"
+
+cp "$STAGE/appcast.xml" "$ROOT_DIR/dist/appcast.xml"
+
+if ! git -C "$ROOT_DIR" rev-parse "$TAG" >/dev/null 2>&1; then
+    git -C "$ROOT_DIR" tag "$TAG"
+fi
+git -C "$ROOT_DIR" push origin HEAD "$TAG"
+
+echo "==> Publishing GitHub Release $TAG..."
+gh release create "$TAG" \
+    "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
+    "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" \
+    "$ROOT_DIR/dist/appcast.xml" \
+    --title "CommandSpace ${TAG}" \
+    --generate-notes
+
+echo "Released ${TAG}: https://github.com/${REPO_SLUG}/releases/tag/${TAG}"

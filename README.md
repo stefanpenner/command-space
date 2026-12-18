@@ -83,21 +83,16 @@ Or install the LaunchAgent with an alternate hotkey:
 
 ## Publishing Updates (Sparkle)
 
-Releases are automated via `.github/workflows/release.yml` and host both the app archives and the EdDSA-signed `appcast.xml` on GitHub Releases:
+Releases are built and signed locally from your Mac (your Sparkle Ed25519 private key stays in macOS Keychain — no CI or uploaded secrets needed):
 
-1. Generate a Sparkle Ed25519 keypair once:
+1. Generate your Sparkle Ed25519 keypair once:
    ```bash
    ./scripts/bundle.sh --fetch-sparkle
    ./.cache/sparkle/Sparkle-2.7.0/bin/generate_keys
-   ./.cache/sparkle/Sparkle-2.7.0/bin/generate_keys -x sparkle_private.key
    ```
-2. Add two repository secrets in GitHub (**Settings → Secrets and variables → Actions**):
-   - `SPARKLE_PUBLIC_ED_KEY` — the base64 public key printed by `generate_keys`
-   - `SPARKLE_PRIVATE_ED_KEY` — the contents of `sparkle_private.key` (delete the local file after saving to your password manager)
-3. Tag and push a release:
+2. Publish a release:
    ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
+   ./scripts/release.sh 0.1.0
    ```
 
-GitHub Actions builds `CommandSpace.app` with Sparkle embedded, signs `appcast.xml`, and publishes the `.dmg`, `.zip`, and `appcast.xml` to the release so existing installs update automatically.
+`scripts/release.sh` runs tests, builds `CommandSpace.app` (with Sparkle embedded and your Keychain public key in `Info.plist`), creates `.dmg` and `.zip`, signs `appcast.xml` via Sparkle, pushes the `v0.1.0` tag, and publishes everything to GitHub Releases so existing installs update automatically.
