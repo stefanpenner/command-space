@@ -47,6 +47,7 @@ pub enum LaunchTarget {
     RexWindow {
         session_id: String,
         window_id: String,
+        block_id: Option<String>,
         app_path: PathBuf,
     },
     RexRun {
@@ -135,106 +136,135 @@ impl FuzzyRanker {
         let trimmed = query.trim();
         self.scratch.clear();
 
-        // `!<command>` runs `<command>` in a new Rex pane.
+        // `!<query>` autocompletes existing Rex tabs/panes AND offers running `<query>` in a new Rex pane.
         if let Some(rest) = trimmed.strip_prefix('!') {
             let cmd = rest.trim();
-            if cmd.is_empty() {
-                return Vec::new();
-            }
-            let rex_app = catalog
+            let rex_entries: Vec<Arc<AppEntry>> = catalog
                 .iter()
-                .find_map(|e| match &e.target {
-                    LaunchTarget::RexWindow { app_path, .. } => Some(app_path.clone()),
-                    LaunchTarget::AppBundle(p)
-                        if p.file_name().and_then(|n| n.to_str()) == Some("Rex.app") =>
-                    {
-                        Some(p.clone())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| PathBuf::from("/Applications/Rex.app"));
-            let entry = AppEntry::new_with_target(
-                format!("rex-run:{cmd}"),
-                cmd.to_string(),
-                rex_app.clone(),
-                "Rex · new pane".to_string(),
-                LaunchTarget::RexRun {
-                    command: cmd.to_string(),
-                    app_path: rex_app,
-                },
-            );
-            return vec![RankedMatch {
-                app: Arc::new(entry),
-                score: u32::MAX,
-            }];
+                .filter(|e| matches!(e.target, LaunchTarget::RexWindow { .. }))
+                .cloned()
+                .collect();
+
+            let mut out = if cmd.is_empty() {
+                self.rank_slice_empty(&rex_entries, frecency)
+            } else {
+                self.rank_slice_fuzzy(cmd, &rex_entries, frecency)
+            };
+
+            if !cmd.is_empty() {
+                let rex_app = catalog
+                    .iter()
+                    .find_map(|e| match &e.target {
+                        LaunchTarget::RexWindow { app_path, .. } => Some(app_path.clone()),
+                        LaunchTarget::AppBundle(p)
+                            if p.file_name().and_then(|n| n.to_str()) == Some("Rex.app") =>
+                        {
+                            Some(p.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/Applications/Rex.app"));
+                let entry = AppEntry::new_with_target(
+                    format!("rex-run:{cmd}"),
+                    cmd.to_string(),
+                    rex_app.clone(),
+                    "Rex · new pane".to_string(),
+                    LaunchTarget::RexRun {
+                        command: cmd.to_string(),
+                        app_path: rex_app,
+                    },
+                );
+                out.push(RankedMatch {
+                    app: Arc::new(entry),
+                    score: 0,
+                });
+            }
+            return out;
         }
 
         if trimmed.is_empty() {
-            // `catalog` is pre-sorted by `(name_lower, id)`. Partition into the small
-            // frecency > 0 prefix (sorted descending) + already-sorted frecency == 0 tail in O(N).
-            if frecency.is_empty() {
-                return catalog
-                    .iter()
-                    .map(|app| RankedMatch {
-                        app: Arc::clone(app),
-                        score: 0,
-                    })
-                    .collect();
-            }
-            for (idx, app) in catalog.iter().enumerate() {
-                if let Some(&frec) = frecency.get(&app.id) {
-                    if frec > 0 {
-                        self.scratch.push((frec, frec, idx));
-                    }
-                }
-            }
-            self.scratch.sort_unstable_by(|a, b| {
-                let app_a = &catalog[a.2];
-                let app_b = &catalog[b.2];
-                b.1.cmp(&a.1)
-                    .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
-                    .then_with(|| app_a.id.cmp(&app_b.id))
-            });
-            let mut out = Vec::with_capacity(catalog.len());
-            for &(score, _, idx) in &self.scratch {
-                out.push(RankedMatch {
-                    app: Arc::clone(&catalog[idx]),
-                    score,
-                });
-            }
-            for app in catalog {
-                if frecency.get(&app.id).copied().unwrap_or(0) == 0 {
-                    out.push(RankedMatch {
-                        app: Arc::clone(app),
-                        score: 0,
-                    });
-                }
-            }
-            return out;
+            self.rank_slice_empty(catalog, frecency)
         } else {
-            let query_mask = compute_query_mask(trimmed);
-            let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
-            for (idx, app) in catalog.iter().enumerate() {
-                if (app.ascii_mask & query_mask) != query_mask {
-                    continue;
-                }
-                let haystack = app.name_utf32.slice(..);
-                if let Some(match_score) = pattern.score(haystack, &mut self.matcher) {
-                    let frec = frecency.get(&app.id).copied().unwrap_or(0);
-                    let boosted = match_score.saturating_add(frec.min(64).saturating_mul(6));
-                    self.scratch.push((boosted, frec, idx));
+            self.rank_slice_fuzzy(trimmed, catalog, frecency)
+        }
+    }
+
+    fn rank_slice_empty(
+        &mut self,
+        catalog: &[Arc<AppEntry>],
+        frecency: &HashMap<String, u32>,
+    ) -> Vec<RankedMatch> {
+        self.scratch.clear();
+        if frecency.is_empty() {
+            return catalog
+                .iter()
+                .map(|app| RankedMatch {
+                    app: Arc::clone(app),
+                    score: 0,
+                })
+                .collect();
+        }
+        for (idx, app) in catalog.iter().enumerate() {
+            if let Some(&frec) = frecency.get(&app.id) {
+                if frec > 0 {
+                    self.scratch.push((frec, frec, idx));
                 }
             }
-            self.scratch.sort_unstable_by(|a, b| {
-                let app_a = &catalog[a.2];
-                let app_b = &catalog[b.2];
-                b.0.cmp(&a.0)
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| app_a.name.len().cmp(&app_b.name.len()))
-                    .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
-                    .then_with(|| app_a.id.cmp(&app_b.id))
+        }
+        self.scratch.sort_unstable_by(|a, b| {
+            let app_a = &catalog[a.2];
+            let app_b = &catalog[b.2];
+            b.1.cmp(&a.1)
+                .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
+                .then_with(|| app_a.id.cmp(&app_b.id))
+        });
+        let mut out = Vec::with_capacity(catalog.len());
+        for &(score, _, idx) in &self.scratch {
+            out.push(RankedMatch {
+                app: Arc::clone(&catalog[idx]),
+                score,
             });
         }
+        for app in catalog {
+            if frecency.get(&app.id).copied().unwrap_or(0) == 0 {
+                out.push(RankedMatch {
+                    app: Arc::clone(app),
+                    score: 0,
+                });
+            }
+        }
+        out
+    }
+
+    fn rank_slice_fuzzy(
+        &mut self,
+        trimmed: &str,
+        catalog: &[Arc<AppEntry>],
+        frecency: &HashMap<String, u32>,
+    ) -> Vec<RankedMatch> {
+        self.scratch.clear();
+        let query_mask = compute_query_mask(trimmed);
+        let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
+        for (idx, app) in catalog.iter().enumerate() {
+            if (app.ascii_mask & query_mask) != query_mask {
+                continue;
+            }
+            let haystack = app.name_utf32.slice(..);
+            if let Some(match_score) = pattern.score(haystack, &mut self.matcher) {
+                let frec = frecency.get(&app.id).copied().unwrap_or(0);
+                let boosted = match_score.saturating_add(frec.min(64).saturating_mul(6));
+                self.scratch.push((boosted, frec, idx));
+            }
+        }
+        self.scratch.sort_unstable_by(|a, b| {
+            let app_a = &catalog[a.2];
+            let app_b = &catalog[b.2];
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| app_a.name.len().cmp(&app_b.name.len()))
+                .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
+                .then_with(|| app_a.id.cmp(&app_b.id))
+        });
 
         self.scratch
             .iter()

@@ -58,9 +58,23 @@ struct RexSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct RexBlock {
+    block_id: String,
+    label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RexWindow {
     window_id: String,
     label: String,
+    blocks: Vec<RexBlock>,
+}
+
+fn is_generic_shell_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "" | "shell" | "zsh" | "bash" | "sh" | "fish"
+    )
 }
 
 /// Fetches all live Rex tabs across all sessions without auto-starting a server.
@@ -108,7 +122,7 @@ pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
         };
 
         for win in windows {
-            let name = if win.label.trim().is_empty() {
+            let win_name = if win.label.trim().is_empty() {
                 "Rex Tab".to_string()
             } else {
                 win.label
@@ -116,15 +130,37 @@ pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
             let id = format!("rex:{}:{}", sess.session_id, win.window_id);
             entries.push(AppEntry::new_with_target(
                 id,
-                name,
+                win_name.clone(),
                 rex_app.to_path_buf(),
                 subtitle.clone(),
                 LaunchTarget::RexWindow {
                     session_id: sess.session_id.clone(),
-                    window_id: win.window_id,
+                    window_id: win.window_id.clone(),
+                    block_id: None,
                     app_path: rex_app.to_path_buf(),
                 },
             ));
+
+            // Also index named non-generic panes (blocks) inside each tab (e.g. panes spawned with `!agy`).
+            for blk in win.blocks {
+                let blk_name = blk.label.trim();
+                if is_generic_shell_label(blk_name) || blk_name.eq_ignore_ascii_case(&win_name) {
+                    continue;
+                }
+                let blk_id = format!("rex:{}:{}:{}", sess.session_id, win.window_id, blk.block_id);
+                entries.push(AppEntry::new_with_target(
+                    blk_id,
+                    blk_name.to_string(),
+                    rex_app.to_path_buf(),
+                    format!("Rex · {win_name}"),
+                    LaunchTarget::RexWindow {
+                        session_id: sess.session_id.clone(),
+                        window_id: win.window_id.clone(),
+                        block_id: Some(blk.block_id),
+                        app_path: rex_app.to_path_buf(),
+                    },
+                ));
+            }
         }
     }
 
@@ -148,7 +184,12 @@ fn find_macos_client_id(rex_bin: &Path) -> Option<String> {
 ///
 /// Uses the `session.select` client action (which requires Remote Control enabled
 /// in Rex.app -> Settings -> General), plus `rex window focus` to sync server state.
-pub fn focus_rex_window(rex_bin: &Path, session_id: &str, window_id: &str) {
+pub fn focus_rex_window(
+    rex_bin: &Path,
+    session_id: &str,
+    window_id: &str,
+    block_id: Option<&str>,
+) {
     if let Some(client_id) = find_macos_client_id(rex_bin) {
         let out = Command::new(rex_bin)
             .args([
@@ -188,6 +229,25 @@ pub fn focus_rex_window(rex_bin: &Path, session_id: &str, window_id: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+
+    if let Some(bid) = block_id {
+        let _ = Command::new(rex_bin)
+            .args([
+                "--autostart=false",
+                "--timeout",
+                "3s",
+                "block",
+                "focus",
+                bid,
+                "-s",
+                session_id,
+                "-w",
+                window_id,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Opens a new split pane in the active Rex session/tab and runs `command`
@@ -334,11 +394,12 @@ where
 }
 
 fn is_structural_rex_event(line: &str) -> bool {
-    // Only refresh on session/window lifecycle or rename events; ignore noisy terminal output/focus ticks.
     line.contains("window_")
         || line.contains("session_")
+        || line.contains("block_")
         || line.contains("\"window\"")
         || line.contains("\"session\"")
+        || line.contains("\"block\"")
         || line.contains("renamed")
         || line.contains("created")
         || line.contains("closed")
@@ -371,7 +432,28 @@ fn parse_windows_json(json: &str) -> Vec<RexWindow> {
     for obj in iter_top_level_objects(arr) {
         if let Some(window_id) = extract_string_field(obj, "window_id") {
             let label = extract_string_field(obj, "label").unwrap_or_default();
-            out.push(RexWindow { window_id, label });
+            let mut blocks = Vec::new();
+            if let Some(layers_arr) = find_named_array(obj, "layers") {
+                for layer_obj in iter_top_level_objects(layers_arr) {
+                    if let Some(blocks_arr) = find_named_array(layer_obj, "blocks") {
+                        for blk_obj in iter_top_level_objects(blocks_arr) {
+                            if let Some(block_id) = extract_string_field(blk_obj, "block_id") {
+                                let blk_label =
+                                    extract_string_field(blk_obj, "label").unwrap_or_default();
+                                blocks.push(RexBlock {
+                                    block_id,
+                                    label: blk_label,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(RexWindow {
+                window_id,
+                label,
+                blocks,
+            });
         }
     }
     out

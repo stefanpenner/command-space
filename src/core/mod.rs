@@ -527,6 +527,7 @@ mod tests {
             LaunchTarget::RexWindow {
                 session_id: "session:1".into(),
                 window_id: "window:1".into(),
+                block_id: None,
                 app_path: PathBuf::from("/Applications/Rex.app"),
             },
         );
@@ -553,16 +554,46 @@ mod tests {
     }
 
     #[test]
-    fn bang_command_creates_rex_run_pane_action() {
+    fn bang_command_autocompletes_rex_panes_and_offers_new_pane() {
         let mut m = LauncherMachine::new(vec![app("Rex"), app("Safari")], 1, HashMap::new());
+        let rex_tab = AppEntry::new_with_target(
+            "rex:session:1:window:1".into(),
+            "Bazel delta".into(),
+            PathBuf::from("/Applications/Rex.app"),
+            "Rex · starlift-flywheel".into(),
+            LaunchTarget::RexWindow {
+                session_id: "session:1".into(),
+                window_id: "window:1".into(),
+                block_id: None,
+                app_path: PathBuf::from("/Applications/Rex.app"),
+            },
+        );
+        m.handle(Event::RexTabsUpdated {
+            ver: 1,
+            tabs: vec![rex_tab],
+        });
         m.handle(Event::HotkeyPressed);
 
-        // Bare "!" shows nothing so Enter is a safe no-op.
+        // Bare "!" lists existing Rex tabs/panes.
         m.handle(Event::QueryChanged("!".into()));
-        assert!(m.results().is_empty());
-        assert_eq!(m.selected_idx(), None);
+        assert_eq!(m.results().len(), 1);
+        assert_eq!(m.results()[0].app.name, "Bazel delta");
 
-        // "!agy" produces a RexRun action for "agy".
+        // "!baz" autocompletes existing "Bazel delta" first, with "baz (new pane)" second.
+        m.handle(Event::QueryChanged("!baz".into()));
+        assert_eq!(m.results().len(), 2);
+        assert_eq!(m.results()[0].app.name, "Bazel delta");
+        assert!(matches!(
+            m.results()[0].app.target,
+            LaunchTarget::RexWindow { .. }
+        ));
+        assert_eq!(m.results()[1].app.name, "baz");
+        assert!(matches!(
+            m.results()[1].app.target,
+            LaunchTarget::RexRun { .. }
+        ));
+
+        // "!agy" has no existing Rex match, so "agy (new pane)" is #1.
         m.handle(Event::QueryChanged("!agy".into()));
         assert_eq!(m.results().len(), 1);
         assert_eq!(m.results()[0].app.name, "agy");
@@ -574,7 +605,7 @@ mod tests {
 
         let fx = m.handle(Event::Confirm);
         assert_eq!(m.panel(), PanelVisibility::Hidden);
-        assert_eq!(fx.len(), 2); // HidePanel + LaunchApp (no frecency persistence)
+        assert_eq!(fx.len(), 2);
         assert!(matches!(
             &fx[1],
             Effect::LaunchApp(a) if matches!(&a.target, LaunchTarget::RexRun { command, .. } if command == "agy")

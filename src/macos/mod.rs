@@ -472,6 +472,7 @@ fn launch_app_direct(app: &AppEntry) {
         LaunchTarget::RexWindow {
             session_id,
             window_id,
+            block_id,
             app_path,
         } => {
             let path_str = NSString::from_str(&app_path.to_string_lossy());
@@ -480,8 +481,9 @@ fn launch_app_direct(app: &AppEntry) {
             if let Some(rex_bin) = rex::find_rex_binary() {
                 let sid = session_id.clone();
                 let wid = window_id.clone();
+                let bid = block_id.clone();
                 std::thread::spawn(move || {
-                    rex::focus_rex_window(&rex_bin, &sid, &wid);
+                    rex::focus_rex_window(&rex_bin, &sid, &wid, bid.as_deref());
                 });
             }
         }
