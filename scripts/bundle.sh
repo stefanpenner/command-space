@@ -11,10 +11,10 @@ set -euo pipefail
 #   --sparkle <path>            Embed an existing local Sparkle.framework
 #   --sparkle-version <ver>     Sparkle release version (default: 2.7.0)
 #   --version <semver>          CFBundleShortVersionString (default: Cargo.toml version)
-#   --build-number <int>        CFBundleVersion (default: 1)
+#   --build-number <int>        CFBundleVersion (default: git commit count, or 1)
 #   --feed-url <https://...>    Sparkle SUFeedURL (default: GitHub latest release appcast.xml)
 #   --ed-key <base64>           Sparkle SUPublicEDKey (or env SPARKLE_PUBLIC_ED_KEY)
-#   --sign <identity>           codesign identity (default: "-" ad-hoc; or env CODESIGN_IDENTITY)
+#   --sign <identity>           codesign identity (default: auto-detected Developer ID, else "-" ad-hoc; or env CODESIGN_IDENTITY)
 #   --zip                       Also create dist/CommandSpace-<version>.zip (for Sparkle updates)
 #   --dmg                       Also create dist/CommandSpace-<version>.dmg (drag-to-Applications)
 #   -h, --help                  Show this help
@@ -27,13 +27,14 @@ BIN_PATH="$APP_DIR/Contents/MacOS/command-space"
 
 DEFAULT_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)"
 APP_VERSION="${APP_VERSION:-${DEFAULT_VERSION:-0.1.0}}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+DEFAULT_BUILD_NUMBER="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
+BUILD_NUMBER="${BUILD_NUMBER:-${DEFAULT_BUILD_NUMBER:-1}}"
 SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
 FETCH_SPARKLE=0
 SPARKLE_FRAMEWORK="${SPARKLE_FRAMEWORK:-}"
 FEED_URL="${SPARKLE_FEED_URL:-https://github.com/stefanpenner/command-space/releases/latest/download/appcast.xml}"
 ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 MAKE_ZIP=0
 MAKE_DMG=0
 
@@ -59,6 +60,15 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+        | head -n1 || true)"
+    if [[ -z "$SIGN_IDENTITY" ]]; then
+        SIGN_IDENTITY="-"
+    fi
+fi
 
 if [[ "$FETCH_SPARKLE" -eq 1 && -z "$SPARKLE_FRAMEWORK" ]]; then
     SPARKLE_CACHE="$ROOT_DIR/.cache/sparkle/Sparkle-$SPARKLE_VERSION"
@@ -198,6 +208,11 @@ codesign --verify --strict --deep "$APP_DIR"
 
 echo "Built $APP_DIR (v${APP_VERSION}, build ${BUILD_NUMBER})"
 echo "Binary size: $(du -h "$BIN_PATH" | awk '{print $1}')"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "Code signing: ad-hoc (-)"
+else
+    echo "Code signing: $SIGN_IDENTITY"
+fi
 if [[ -n "$SPARKLE_FRAMEWORK" && -n "$ED_KEY" ]]; then
     echo "Sparkle 2: LIVE (feed=$FEED_URL)"
 elif [[ -n "$SPARKLE_FRAMEWORK" ]]; then

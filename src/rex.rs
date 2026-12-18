@@ -131,8 +131,49 @@ pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
     entries
 }
 
-/// Focuses the given Rex window (tab) inside its session. Runs off the UI thread.
+/// Finds the connected macOS Rex.app client ID via `rex client ls --json`.
+fn find_macos_client_id(rex_bin: &Path) -> Option<String> {
+    let out = Command::new(rex_bin)
+        .args(["--autostart=false", "--timeout", "2s", "client", "ls", "--json"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_macos_client_id_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Switches Rex.app to the target session and tab (`window_id`). Runs off the UI thread.
+///
+/// Uses the `session.select` client action (which requires Remote Control enabled
+/// in Rex.app -> Settings -> General), plus `rex window focus` to sync server state.
 pub fn focus_rex_window(rex_bin: &Path, session_id: &str, window_id: &str) {
+    if let Some(client_id) = find_macos_client_id(rex_bin) {
+        let out = Command::new(rex_bin)
+            .args([
+                "--autostart=false",
+                "--timeout",
+                "3s",
+                "-C",
+                &client_id,
+                "do",
+                "session.select",
+                &format!("session_id={session_id}"),
+                &format!("window_id={window_id}"),
+            ])
+            .output();
+        if let Ok(o) = out {
+            if !o.status.success() {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let msg = err.trim();
+                if !msg.is_empty() {
+                    eprintln!("rex focus: {msg}");
+                }
+            }
+        }
+    }
+
     let _ = Command::new(rex_bin)
         .args([
             "--autostart=false",
@@ -217,6 +258,32 @@ fn parse_windows_json(json: &str) -> Vec<RexWindow> {
         }
     }
     out
+}
+
+fn parse_macos_client_id_json(json: &str) -> Option<String> {
+    let arr = find_named_array(json, "clients")?;
+    for obj in iter_top_level_objects(arr) {
+        if let Some(info_obj) = find_named_object(obj, "info") {
+            let kind = extract_string_field(info_obj, "kind");
+            let platform = extract_string_field(info_obj, "platform");
+            if kind.as_deref() == Some("app") && platform.as_deref() == Some("macos") {
+                if let Some(cid) = extract_string_field(obj, "client_id") {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_named_object<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let idx = s.find(&needle)?;
+    let rest = &s[idx + needle.len()..];
+    let brace_rel = rest.find('{')?;
+    let start = idx + needle.len() + brace_rel;
+    let end = find_matching_delim(s, start, b'{', b'}')?;
+    Some(&s[start..=end])
 }
 
 /// Finds the slice `[ ... ]` belonging to `"<key>": [ ... ]` at the outer level.
@@ -430,6 +497,26 @@ mod tests {
         assert_eq!(windows[0].label, "Cockpit");
         assert_eq!(windows[1].window_id, "window:222");
         assert_eq!(windows[1].label, "Bazel delta");
+    }
+
+    #[test]
+    fn parses_macos_rex_app_client_id() {
+        let clients_json = r#"{
+          "clients": [
+            {
+              "client_id": "client:cli-1",
+              "info": { "kind": "cli", "platform": "macos", "name": "rex" }
+            },
+            {
+              "client_id": "client:app-1",
+              "info": { "kind": "app", "platform": "macos", "name": "Rex" }
+            }
+          ]
+        }"#;
+        assert_eq!(
+            parse_macos_client_id_json(clients_json).as_deref(),
+            Some("client:app-1")
+        );
     }
 
     #[test]
