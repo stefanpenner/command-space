@@ -257,6 +257,8 @@ struct Controller {
     _hotkey: Option<HotkeyHandle>,
     previous_app: Option<Retained<NSRunningApplication>>,
     icon_cache: HashMap<String, Retained<CGImage>>,
+    label_cache: HashMap<String, (Retained<NSString>, Retained<NSString>)>,
+    empty_str: Retained<NSString>,
     active_show_epoch: u64,
     scroll_offset: usize,
     anchor_top_y: f64,
@@ -333,12 +335,15 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
                     }
                 }
                 ctrl.prepare_show(mtm, show_epoch);
-                Some((ctrl.panel.clone(), ctrl.search_field.clone()))
+                Some((
+                    ctrl.panel.clone(),
+                    ctrl.search_field.clone(),
+                    ctrl.empty_str.clone(),
+                ))
             });
-            if let Some((panel, search_field)) = handles {
+            if let Some((panel, search_field, empty_str)) = handles {
                 if !search_field.stringValue().is_empty() {
-                    let empty = NSString::from_str("");
-                    search_field.setStringValue(&empty);
+                    search_field.setStringValue(&empty_str);
                 }
                 let app = NSApplication::sharedApplication(mtm);
                 #[allow(deprecated)]
@@ -594,19 +599,20 @@ impl Controller {
                     missing_icons.push(Arc::clone(app));
                 }
 
-                let row = &mut self.rows[i];
-
                 if needs_vis {
-                    row.container.setHidden(false);
-                    row.displayed_visible = true;
+                    self.rows[i].container.setHidden(false);
+                    self.rows[i].displayed_visible = true;
                 }
 
                 if needs_frame {
-                    row.container.setFrame(cg_rect(8.0, row_y, row_w, ROW_HEIGHT));
-                    row.displayed_y = row_y;
+                    self.rows[i]
+                        .container
+                        .setFrame(cg_rect(8.0, row_y, row_w, ROW_HEIGHT));
+                    self.rows[i].displayed_y = row_y;
                 }
 
                 if needs_icon {
+                    let row = &mut self.rows[i];
                     unsafe {
                         let contents = cached_icon.map(|cg| {
                             let ptr: *const CGImage = &**cg;
@@ -618,17 +624,26 @@ impl Controller {
                 }
 
                 if needs_content {
-                    let title_str = NSString::from_str(&app.name);
-                    let sub_str = NSString::from_str(&app.subtitle);
+                    let (title_str, sub_str) = self
+                        .label_cache
+                        .entry(app.id.clone())
+                        .or_insert_with(|| {
+                            (
+                                NSString::from_str(&app.name),
+                                NSString::from_str(&app.subtitle),
+                            )
+                        });
+                    let row = &mut self.rows[i];
                     unsafe {
-                        let t_obj: &AnyObject = &*(Retained::as_ptr(&title_str) as *const AnyObject);
-                        let s_obj: &AnyObject = &*(Retained::as_ptr(&sub_str) as *const AnyObject);
+                        let t_obj: &AnyObject = &*(Retained::as_ptr(title_str) as *const AnyObject);
+                        let s_obj: &AnyObject = &*(Retained::as_ptr(sub_str) as *const AnyObject);
                         row.title.setString(Some(t_obj));
                         row.subtitle.setString(Some(s_obj));
                     }
                     row.displayed_id = Some(app.id.clone());
                 }
 
+                let row = &mut self.rows[i];
                 if needs_sel {
                     row.container.setOpacity(if is_selected { 1.0 } else { 0.74 });
                     row.displayed_selected = is_selected;
@@ -954,6 +969,8 @@ fn build_controller(
         _hotkey: hotkey,
         previous_app: None,
         icon_cache: HashMap::with_capacity(app_count),
+        label_cache: HashMap::with_capacity(app_count),
+        empty_str: NSString::from_str(""),
         active_show_epoch: 0,
         scroll_offset: 0,
         anchor_top_y: 700.0,

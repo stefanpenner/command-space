@@ -68,6 +68,8 @@ impl LauncherMachine {
         initial_ver: u64,
         frecency: HashMap<String, u32>,
     ) -> Self {
+        let mut catalog: Vec<Arc<AppEntry>> = initial_catalog.into_iter().map(Arc::new).collect();
+        catalog.sort_unstable_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id)));
         let machine = Self {
             panel: PanelVisibility::Hidden,
             show_epoch: 0,
@@ -75,7 +77,7 @@ impl LauncherMachine {
             results: Vec::new(),
             selected_idx: None,
             frecency,
-            index_catalog: initial_catalog.into_iter().map(Arc::new).collect(),
+            index_catalog: catalog,
             index_ver: initial_ver,
             ranker: FuzzyRanker::default(),
         };
@@ -260,7 +262,11 @@ impl LauncherMachine {
             Event::ScanCompleted { ver, apps } => {
                 // TLA+ `IndexMonotonic`: ignore stale/out-of-order scans.
                 if ver > self.index_ver {
-                    self.index_catalog = apps.into_iter().map(Arc::new).collect();
+                    let mut catalog: Vec<Arc<AppEntry>> = apps.into_iter().map(Arc::new).collect();
+                    catalog.sort_unstable_by(|a, b| {
+                        a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id))
+                    });
+                    self.index_catalog = catalog;
                     self.index_ver = ver;
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);

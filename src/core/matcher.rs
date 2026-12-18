@@ -108,9 +108,23 @@ impl FuzzyRanker {
         self.scratch.clear();
 
         if trimmed.is_empty() {
+            // `catalog` is pre-sorted by `(name_lower, id)`. Partition into the small
+            // frecency > 0 prefix (sorted descending) + already-sorted frecency == 0 tail in O(N).
+            if frecency.is_empty() {
+                return catalog
+                    .iter()
+                    .map(|app| RankedMatch {
+                        app: Arc::clone(app),
+                        score: 0,
+                    })
+                    .collect();
+            }
             for (idx, app) in catalog.iter().enumerate() {
-                let frec = frecency.get(&app.id).copied().unwrap_or(0);
-                self.scratch.push((frec, frec, idx));
+                if let Some(&frec) = frecency.get(&app.id) {
+                    if frec > 0 {
+                        self.scratch.push((frec, frec, idx));
+                    }
+                }
             }
             self.scratch.sort_unstable_by(|a, b| {
                 let app_a = &catalog[a.2];
@@ -119,6 +133,22 @@ impl FuzzyRanker {
                     .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
                     .then_with(|| app_a.id.cmp(&app_b.id))
             });
+            let mut out = Vec::with_capacity(catalog.len());
+            for &(score, _, idx) in &self.scratch {
+                out.push(RankedMatch {
+                    app: Arc::clone(&catalog[idx]),
+                    score,
+                });
+            }
+            for app in catalog {
+                if frecency.get(&app.id).copied().unwrap_or(0) == 0 {
+                    out.push(RankedMatch {
+                        app: Arc::clone(app),
+                        score: 0,
+                    });
+                }
+            }
+            return out;
         } else {
             let query_mask = compute_query_mask(trimmed);
             let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
