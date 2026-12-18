@@ -41,7 +41,7 @@
 
 ### Or build from source
 
-Requires macOS 13+ and Rust (`cargo`):
+Requires macOS 27 and Rust (`cargo`):
 
 ```bash
 git clone https://github.com/stefanpenner/command-space.git

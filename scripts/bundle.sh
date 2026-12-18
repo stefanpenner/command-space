@@ -80,7 +80,8 @@ if [[ -n "$SPARKLE_FRAMEWORK" && ! -d "$SPARKLE_FRAMEWORK" ]]; then
 fi
 
 echo "Building release binary..."
-cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
+MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.0}" \
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml"
 
 TARGET_DIR="$(cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 BUILT_BIN="$TARGET_DIR/release/command-space"
@@ -159,7 +160,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>27.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -219,6 +220,6 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
     cp -R "$APP_DIR" "$STAGE_DIR/$APP_NAME"
     ln -s /Applications "$STAGE_DIR/Applications"
     rm -f "$DMG_PATH"
-    hdiutil create -volname "CommandSpace" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+    diskutil image create from --format UDZO --volumeName "CommandSpace" "$STAGE_DIR" "$DMG_PATH" >/dev/null
     echo "Created $DMG_PATH"
 fi
