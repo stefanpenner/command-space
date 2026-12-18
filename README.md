@@ -29,6 +29,7 @@
 - **Instant** — native Rust + AppKit (`~600 KB` binary), microsecond fuzzy search, single-frame GPU rendering.
 - **Fuzzy & frecency-ranked** — type initials or fragments (`vsc` → Visual Studio Code, `saf` → Safari); apps you open often float to the top.
 - **Flat, dark, distraction-free** — no Dock icon, no web views, works over fullscreen Spaces, no Accessibility permission required.
+- **Rex tabs** — fuzzy-search and jump straight to live Rex tabs (enable **Remote Control** in Rex → Settings → General).
 - **Automatic updates** — installs as a standard macOS app with built-in [Sparkle](https://sparkle-project.org/) updates.
 
 ## Performance
