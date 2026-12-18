@@ -485,6 +485,17 @@ fn launch_app_direct(app: &AppEntry) {
                 });
             }
         }
+        LaunchTarget::RexRun { command, app_path } => {
+            let path_str = NSString::from_str(&app_path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&path_str);
+            let _ = ws.openURL(&url);
+            if let Some(rex_bin) = rex::find_rex_binary() {
+                let cmd = command.clone();
+                std::thread::spawn(move || {
+                    rex::open_pane_and_run(&rex_bin, &cmd);
+                });
+            }
+        }
     }
 }
 

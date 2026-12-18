@@ -332,19 +332,25 @@ impl LauncherMachine {
             return Vec::new();
         };
 
-        let entry = self.frecency.entry(target.id.clone()).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let persist = !matches!(target.target, LaunchTarget::RexRun { .. });
+        if persist {
+            let entry = self.frecency.entry(target.id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
 
         // TLA+ `LaunchAlwaysHidesPanel`: hide immediately before opening app.
         self.hide_panel();
 
-        vec![
+        let mut effects = vec![
             Effect::HidePanel {
                 restore_previous_app: false,
             },
             Effect::LaunchApp(target),
-            Effect::PersistFrecency,
-        ]
+        ];
+        if persist {
+            effects.push(Effect::PersistFrecency);
+        }
+        effects
     }
 }
 
@@ -543,6 +549,35 @@ mod tests {
         assert!(matches!(
             m.results()[0].app.target,
             LaunchTarget::RexWindow { .. }
+        ));
+    }
+
+    #[test]
+    fn bang_command_creates_rex_run_pane_action() {
+        let mut m = LauncherMachine::new(vec![app("Rex"), app("Safari")], 1, HashMap::new());
+        m.handle(Event::HotkeyPressed);
+
+        // Bare "!" shows nothing so Enter is a safe no-op.
+        m.handle(Event::QueryChanged("!".into()));
+        assert!(m.results().is_empty());
+        assert_eq!(m.selected_idx(), None);
+
+        // "!agy" produces a RexRun action for "agy".
+        m.handle(Event::QueryChanged("!agy".into()));
+        assert_eq!(m.results().len(), 1);
+        assert_eq!(m.results()[0].app.name, "agy");
+        assert_eq!(m.results()[0].app.subtitle, "Rex · new pane");
+        assert!(matches!(
+            &m.results()[0].app.target,
+            LaunchTarget::RexRun { command, .. } if command == "agy"
+        ));
+
+        let fx = m.handle(Event::Confirm);
+        assert_eq!(m.panel(), PanelVisibility::Hidden);
+        assert_eq!(fx.len(), 2); // HidePanel + LaunchApp (no frecency persistence)
+        assert!(matches!(
+            &fx[1],
+            Effect::LaunchApp(a) if matches!(&a.target, LaunchTarget::RexRun { command, .. } if command == "agy")
         ));
     }
 }

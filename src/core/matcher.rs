@@ -49,6 +49,10 @@ pub enum LaunchTarget {
         window_id: String,
         app_path: PathBuf,
     },
+    RexRun {
+        command: String,
+        app_path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +134,40 @@ impl FuzzyRanker {
     ) -> Vec<RankedMatch> {
         let trimmed = query.trim();
         self.scratch.clear();
+
+        // `!<command>` runs `<command>` in a new Rex pane.
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let cmd = rest.trim();
+            if cmd.is_empty() {
+                return Vec::new();
+            }
+            let rex_app = catalog
+                .iter()
+                .find_map(|e| match &e.target {
+                    LaunchTarget::RexWindow { app_path, .. } => Some(app_path.clone()),
+                    LaunchTarget::AppBundle(p)
+                        if p.file_name().and_then(|n| n.to_str()) == Some("Rex.app") =>
+                    {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| PathBuf::from("/Applications/Rex.app"));
+            let entry = AppEntry::new_with_target(
+                format!("rex-run:{cmd}"),
+                cmd.to_string(),
+                rex_app.clone(),
+                "Rex · new pane".to_string(),
+                LaunchTarget::RexRun {
+                    command: cmd.to_string(),
+                    app_path: rex_app,
+                },
+            );
+            return vec![RankedMatch {
+                app: Arc::new(entry),
+                score: u32::MAX,
+            }];
+        }
 
         if trimmed.is_empty() {
             // `catalog` is pre-sorted by `(name_lower, id)`. Partition into the small

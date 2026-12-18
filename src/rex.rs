@@ -190,6 +190,123 @@ pub fn focus_rex_window(rex_bin: &Path, session_id: &str, window_id: &str) {
         .status();
 }
 
+/// Opens a new split pane in the active Rex session/tab and runs `command`
+/// through an interactive login zsh shell so `~/.zshrc` aliases (like `agy`)
+/// and PATH entries work automatically. Falls back to `rex run` if no session exists.
+pub fn open_pane_and_run(rex_bin: &Path, command: &str) {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let label: String = command.chars().take(48).collect();
+
+    if let Some((session_id, _window_id, block_id)) = find_active_session_and_block(rex_bin) {
+        let mut cmd = Command::new(rex_bin);
+        cmd.args([
+            "--autostart=true",
+            "--timeout",
+            "5s",
+            "split",
+            "-s",
+            &session_id,
+            "-b",
+            &block_id,
+            "--split=right",
+            "--focus",
+            "--label",
+            &label,
+            "--shell=none",
+            "--",
+            &shell,
+            "-lic",
+            command,
+        ]);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return;
+            }
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                eprintln!("rex split: {}", err.trim());
+            }
+        }
+    }
+
+    // Fallback: create a new Rex window/session running the command.
+    let out = Command::new(rex_bin)
+        .args([
+            "--autostart=true",
+            "--timeout",
+            "5s",
+            "run",
+            "--focus",
+            "--label",
+            &label,
+            "--shell=none",
+            "--",
+            &shell,
+            "-lic",
+            command,
+        ])
+        .output();
+    if let Ok(o) = out {
+        if !o.status.success() {
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                eprintln!("rex run: {}", err.trim());
+            }
+        }
+    }
+}
+
+fn find_active_session_and_block(rex_bin: &Path) -> Option<(String, String, String)> {
+    // Prefer the session currently attached to the macOS Rex.app client, falling back to first session.
+    let session_id = find_macos_client_session_id(rex_bin).or_else(|| {
+        let out = Command::new(rex_bin)
+            .args(["--autostart=false", "--timeout", "2s", "ls", "--json"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_sessions_json(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .next()
+            .map(|s| s.session_id)
+    })?;
+
+    let wout = Command::new(rex_bin)
+        .args([
+            "--autostart=false",
+            "--timeout",
+            "2s",
+            "window",
+            "ls",
+            "-s",
+            &session_id,
+            "--json",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !wout.status.success() {
+        return None;
+    }
+    let (window_id, block_id) =
+        parse_active_window_and_block_json(&String::from_utf8_lossy(&wout.stdout))?;
+    Some((session_id, window_id, block_id))
+}
+
+fn find_macos_client_session_id(rex_bin: &Path) -> Option<String> {
+    let out = Command::new(rex_bin)
+        .args(["--autostart=false", "--timeout", "2s", "client", "ls", "--json"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_macos_client_session_id_json(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Runs `rex events --all --json` and invokes `on_change` whenever Rex sessions
 /// or windows change. Returns when the event stream disconnects.
 pub fn stream_rex_events<F>(rex_bin: &Path, mut on_change: F)
@@ -274,6 +391,47 @@ fn parse_macos_client_id_json(json: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_macos_client_session_id_json(json: &str) -> Option<String> {
+    let arr = find_named_array(json, "clients")?;
+    for obj in iter_top_level_objects(arr) {
+        if let Some(info_obj) = find_named_object(obj, "info") {
+            let kind = extract_string_field(info_obj, "kind");
+            let platform = extract_string_field(info_obj, "platform");
+            if kind.as_deref() == Some("app") && platform.as_deref() == Some("macos") {
+                if let Some(sids) = find_named_array(obj, "session_ids") {
+                    if let Some(q) = sids.find('"') {
+                        if let Some((sid, _)) = parse_json_string(sids, q) {
+                            return Some(sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_active_window_and_block_json(json: &str) -> Option<(String, String)> {
+    let active_win = extract_string_field(json, "active_window_id");
+    let arr = find_named_array(json, "windows")?;
+    let mut fallback: Option<(String, String)> = None;
+    for obj in iter_top_level_objects(arr) {
+        let Some(wid) = extract_string_field(obj, "window_id") else {
+            continue;
+        };
+        let Some(bid) = extract_string_field(obj, "focused_block_id") else {
+            continue;
+        };
+        if active_win.as_deref() == Some(wid.as_str()) {
+            return Some((wid, bid));
+        }
+        if fallback.is_none() {
+            fallback = Some((wid, bid));
+        }
+    }
+    fallback
 }
 
 fn find_named_object<'a>(s: &'a str, key: &str) -> Option<&'a str> {
@@ -516,6 +674,22 @@ mod tests {
         assert_eq!(
             parse_macos_client_id_json(clients_json).as_deref(),
             Some("client:app-1")
+        );
+    }
+
+    #[test]
+    fn parses_active_window_and_focused_block() {
+        let win_json = r#"{
+          "session_id": "session:1",
+          "active_window_id": "window:222",
+          "windows": [
+            { "window_id": "window:111", "focused_block_id": "block:aaa" },
+            { "window_id": "window:222", "focused_block_id": "block:bbb" }
+          ]
+        }"#;
+        assert_eq!(
+            parse_active_window_and_block_json(win_json),
+            Some(("window:222".to_string(), "block:bbb".to_string()))
         );
     }
 

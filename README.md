@@ -76,7 +76,8 @@ Remove with `./scripts/uninstall.sh`.
 | Shortcut | Action |
 |---|---|
 | `Cmd+Space` | Toggle launcher anywhere |
-| Type anything | Fuzzy-filter installed apps |
+| Type anything | Fuzzy-filter installed apps & Rex tabs |
+| `!<command>` | Open a new Rex pane and run `<command>` (e.g. `!agy`) |
 | `↑` / `↓`, `Tab` / `Shift+Tab`, `Ctrl+P` / `Ctrl+N` | Move selection |
 | `Enter` or click | Open selected app |
 | `Esc` or click outside | Dismiss |
