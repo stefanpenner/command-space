@@ -26,24 +26,24 @@
 
 **CommandSpace** replaces Spotlight's `Cmd+Space` with a single-purpose native macOS launcher focused solely on opening apps as fast as possible:
 
-- **Instant** — native Rust + AppKit (`~590 KB` binary), microsecond fuzzy search, single-frame GPU rendering.
+- **Instant** — native Rust + AppKit (`~600 KB` binary), microsecond fuzzy search, single-frame GPU rendering.
 - **Fuzzy & frecency-ranked** — type initials or fragments (`vsc` → Visual Studio Code, `saf` → Safari); apps you open often float to the top.
 - **Flat, dark, distraction-free** — no Dock icon, no web views, works over fullscreen Spaces, no Accessibility permission required.
 - **Automatic updates** — installs as a standard macOS app with built-in [Sparkle](https://sparkle-project.org/) updates.
 
 ## Performance
 
-Measured on Apple Silicon (212 installed apps, median of 5 runs):
+Measured on Apple Silicon (macOS 27, 213 installed apps, 5-run medians):
 
-| Metric | Latency / Size |
-|---|---:|
-| Fuzzy search (212 apps) | **1.0 µs** |
-| Arrow navigation + render | **4.6 µs** |
-| Keystroke + full UI render | **~75 µs** |
-| Hotkey open (warm) | **0.27 ms** |
-| Live `/Applications` scan | **1.4 ms** |
-| Cold process startup | **74.8 ms** |
-| Native binary size | **588 KB** |
+| Metric | Measured | Notes |
+|---|---:|---|
+| **Warm open** (`Cmd+Space` → flushed frame) | **~2.0 ms** | `0.27 ms` CPU + WindowServer commit (`CATransaction::flush`) |
+| **Cold open** (`exec` → flushed first frame) | **~103 ms** | Process launch, AppKit init, warm catalog load (`0.2 ms`), first frame |
+| **Fuzzy search** (213 apps) | **1.0 µs** | Pure Rust `nucleo-matcher` + ASCII bitmask prefilter |
+| **Keystroke UI update** (CPU) | **~75 µs** | Updates `CALayer`/`CATextLayer`; always lands on next display frame |
+| **Arrow navigation** (CPU) | **~5 µs** | Moves single shared selection pill layer |
+| **Live `/Applications` scan** | **2–5 ms** | Runs in background; warm cache loads in `0.2 ms` |
+| **Native binary size** | **599 KB** | Stripped `arm64` Mach-O (`585 KiB`) |
 
 ## Install
 

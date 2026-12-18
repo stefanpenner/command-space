@@ -23,7 +23,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSDate, NSNotification, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL};
 use objc2_quartz_core::{
     kCAAlignmentRight, kCAGravityResizeAspect, kCATruncationEnd, CALayer, CATextLayer,
     CATransaction,
@@ -1172,7 +1172,14 @@ pub fn run_bench() -> Result<(), String> {
     let t_ui = t0.elapsed();
 
     dispatch_event(mtm, Event::HotkeyPressed);
+    CATransaction::flush();
     let t_cold_show = t0.elapsed();
+    // Emit immediately after first flushed frame so external callers can measure true exec -> frame.
+    let now_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    println!("COLD_READY epoch_ms={now_epoch_ms:.3} in_proc_ms={:.2}", t_cold_show.as_secs_f64() * 1000.0);
 
     CONTROLLER.with(|cell| {
         if let Some(ctrl) = cell.borrow_mut().as_mut() {
@@ -1180,16 +1187,44 @@ pub fn run_bench() -> Result<(), String> {
         }
     });
 
-    let mut warm_show_samples_us = Vec::with_capacity(10);
-    for _ in 0..10 {
+    let runloop = NSRunLoop::mainRunLoop();
+    let drain_ms = |ms: f64| {
+        let until = NSDate::dateWithTimeIntervalSinceNow(ms / 1000.0);
+        runloop.runUntilDate(&until);
+    };
+
+    // Measure honest warm opens: hide, drain runloop so WindowServer/prev app settle,
+    // then time HotkeyPressed + CATransaction::flush() and check whether key focus landed.
+    let mut warm_show_samples_us = Vec::with_capacity(5);
+    let mut was_inactive_count = 0usize;
+    let mut needed_fallback_count = 0usize;
+    for _ in 0..5 {
         dispatch_event(mtm, Event::Escape);
+        CATransaction::flush();
+        drain_ms(80.0);
+
+        if !app.isActive() {
+            was_inactive_count += 1;
+        }
+
         let ts = Instant::now();
         dispatch_event(mtm, Event::HotkeyPressed);
-        warm_show_samples_us.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+        CATransaction::flush();
+        let immediate_us = ts.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let is_key_now = CONTROLLER.with(|c| {
+            c.borrow().as_ref().map(|ctrl| ctrl.panel.isKeyWindow()).unwrap_or(false)
+        });
+        if !is_key_now {
+            needed_fallback_count += 1;
+            drain_ms(20.0);
+        }
+        warm_show_samples_us.push(immediate_us);
     }
     warm_show_samples_us.sort_by(|a, b| a.total_cmp(b));
     let warm_show_ms = warm_show_samples_us[warm_show_samples_us.len() / 2] / 1000.0;
 
+    // Measure keystroke + render WITH CATransaction::flush()
     let queries = [
         "s", "sa", "saf", "safa", "", "v", "vs", "vsc", "", "t", "te", "ter", "term", "", "g",
         "gh", "gho", "zzz", "",
@@ -1199,23 +1234,28 @@ pub fn run_bench() -> Result<(), String> {
     for _ in 0..k_iters {
         for q in queries {
             dispatch_event(mtm, Event::QueryChanged(q.to_string()));
+            CATransaction::flush();
         }
     }
     let keystroke_us = tk.elapsed().as_secs_f64() * 1_000_000.0 / (k_iters * queries.len()) as f64;
 
+    // Measure arrow navigation + render WITH CATransaction::flush()
     dispatch_event(mtm, Event::QueryChanged(String::new()));
+    CATransaction::flush();
     let ta = Instant::now();
     let a_iters = 80;
     for _ in 0..a_iters {
         dispatch_event(mtm, Event::MoveDown);
+        CATransaction::flush();
     }
     let arrow_us = ta.elapsed().as_secs_f64() * 1_000_000.0 / a_iters as f64;
 
     dispatch_event(mtm, Event::Escape);
+    CATransaction::flush();
     let rss_mb = current_rss_mb();
 
     println!(
-        "BENCH app_ms={:.2} catalog_ms={:.2} ui_ms={:.2} startup_ms={:.2} warm_show_ms={:.3} keystroke_us={:.1} arrow_us={:.1} rss_mb={:.1} apps={}",
+        "BENCH app_ms={:.2} catalog_ms={:.2} ui_ms={:.2} startup_ms={:.2} warm_show_ms={:.3} keystroke_us={:.1} arrow_us={:.1} rss_mb={:.1} apps={} inactive_before={} fallback_needed={}",
         t_app.as_secs_f64() * 1000.0,
         (t_catalog - t_app).as_secs_f64() * 1000.0,
         (t_ui - t_catalog).as_secs_f64() * 1000.0,
@@ -1225,6 +1265,8 @@ pub fn run_bench() -> Result<(), String> {
         arrow_us,
         rss_mb,
         app_count,
+        was_inactive_count,
+        needed_fallback_count,
     );
     Ok(())
 }
