@@ -12,6 +12,14 @@
   An instant, minimal, dark fuzzy app launcher for macOS.
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/demo-light.gif" />
+    <img src="assets/demo-light.gif" width="760" alt="CommandSpace demo" />
+  </picture>
+</p>
+
 ---
 
 ## What it does
