@@ -13,11 +13,11 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
+    NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
     NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
-    NSResponder, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSResponder, NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -255,6 +255,7 @@ struct Controller {
     rows: Vec<RowLayers>,
     _delegate: Retained<LauncherDelegate>,
     _hotkey: Option<HotkeyHandle>,
+    previous_app: Option<Retained<NSRunningApplication>>,
     icon_cache: HashMap<String, Retained<CGImage>>,
     active_show_epoch: u64,
     scroll_offset: usize,
@@ -319,9 +320,18 @@ fn dispatch_event(mtm: MainThreadMarker, event: Event) {
 fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
     match effect {
         Effect::ShowPanel { show_epoch } => {
+            // Capture the previously frontmost app before activating ourselves so
+            // dismissing can hand focus straight back without calling `app.hide(None)`.
+            let prev = NSWorkspace::sharedWorkspace().frontmostApplication();
+            let my_pid = std::process::id() as i32;
             let handles = CONTROLLER.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let ctrl = borrow.as_mut()?;
+                if let Some(p) = prev {
+                    if p.processIdentifier() != my_pid {
+                        ctrl.previous_app = Some(p);
+                    }
+                }
                 ctrl.prepare_show(mtm, show_epoch);
                 Some((ctrl.panel.clone(), ctrl.search_field.clone()))
             });
@@ -340,14 +350,23 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
         Effect::HidePanel {
             restore_previous_app,
         } => {
-            let panel = CONTROLLER.with(|cell| {
-                cell.borrow().as_ref().map(|ctrl| ctrl.panel.clone())
+            let (panel, prev_app) = CONTROLLER.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(ctrl) = borrow.as_mut() else {
+                    return (None, None);
+                };
+                let prev = if restore_previous_app {
+                    ctrl.previous_app.take()
+                } else {
+                    ctrl.previous_app = None;
+                    None
+                };
+                (Some(ctrl.panel.clone()), prev)
             });
             if let Some(panel) = panel {
                 panel.orderOut(None);
-                if restore_previous_app {
-                    let app = NSApplication::sharedApplication(mtm);
-                    app.hide(None);
+                if let Some(prev) = prev_app {
+                    let _ = prev.activateWithOptions(NSApplicationActivationOptions::empty());
                 }
             }
         }
@@ -933,6 +952,7 @@ fn build_controller(
         rows,
         _delegate: delegate,
         _hotkey: hotkey,
+        previous_app: None,
         icon_cache: HashMap::with_capacity(app_count),
         active_show_epoch: 0,
         scroll_offset: 0,

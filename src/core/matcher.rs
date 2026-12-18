@@ -5,6 +5,42 @@ use std::sync::Arc;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
 
+#[inline]
+fn ascii_alnum_bit(b: u8) -> u64 {
+    match b {
+        b'a'..=b'z' => 1u64 << (b - b'a'),
+        b'A'..=b'Z' => 1u64 << (b - b'A'),
+        b'0'..=b'9' => 1u64 << (26 + (b - b'0')),
+        _ => 0,
+    }
+}
+
+fn compute_name_mask(name: &str) -> u64 {
+    let mut mask = 0u64;
+    for b in name.bytes() {
+        mask |= ascii_alnum_bit(b);
+    }
+    mask
+}
+
+/// Computes a sound 64-bit ASCII alphanumeric prefilter mask for a nucleo query.
+/// Returns 0 (disable prefilter) if the query uses nucleo special operators (`!`, `|`, `'`, `^`, `$`)
+/// or non-ASCII characters so semantics stay 100% identical to `Pattern::score`.
+fn compute_query_mask(query: &str) -> u64 {
+    let mut mask = 0u64;
+    for b in query.bytes() {
+        if !b.is_ascii() {
+            return 0;
+        }
+        match b {
+            b'!' | b'|' | b'\'' | b'^' | b'$' => return 0,
+            b' ' | b'\t' => {}
+            _ => mask |= ascii_alnum_bit(b),
+        }
+    }
+    mask
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
     /// Canonical identifier (normalized path string).
@@ -13,6 +49,8 @@ pub struct AppEntry {
     pub name: String,
     /// Pre-lowercased name for zero-allocation deterministic sorting.
     pub name_lower: String,
+    /// 64-bit ASCII alphanumeric character presence bitmask for 1-cycle prefiltering.
+    pub ascii_mask: u64,
     /// Pre-converted UTF-32 haystack so keystrokes avoid UTF-8 -> UTF-32 conversion.
     pub name_utf32: Utf32String,
     /// Path to the `.app` bundle.
@@ -24,11 +62,13 @@ pub struct AppEntry {
 impl AppEntry {
     pub fn new(id: String, name: String, path: PathBuf, subtitle: String) -> Self {
         let name_lower = name.to_lowercase();
+        let ascii_mask = compute_name_mask(&name_lower);
         let name_utf32 = Utf32String::from(name.as_str());
         Self {
             id,
             name,
             name_lower,
+            ascii_mask,
             name_utf32,
             path,
             subtitle,
@@ -58,8 +98,6 @@ impl Default for FuzzyRanker {
 
 impl FuzzyRanker {
     /// Mirrors `RankAndFilter(q, cat, frec)` in `spec/Launcher.tla`.
-    /// Pre-converted UTF-32 haystacks + reusable scratch buffer keep per-keystroke
-    /// matching in the tens-of-microseconds range with zero String/PathBuf clones.
     pub fn rank_and_filter(
         &mut self,
         query: &str,
@@ -82,8 +120,12 @@ impl FuzzyRanker {
                     .then_with(|| app_a.id.cmp(&app_b.id))
             });
         } else {
+            let query_mask = compute_query_mask(trimmed);
             let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
             for (idx, app) in catalog.iter().enumerate() {
+                if (app.ascii_mask & query_mask) != query_mask {
+                    continue;
+                }
                 let haystack = app.name_utf32.slice(..);
                 if let Some(match_score) = pattern.score(haystack, &mut self.matcher) {
                     let frec = frecency.get(&app.id).copied().unwrap_or(0);
