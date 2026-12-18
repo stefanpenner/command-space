@@ -21,6 +21,7 @@ if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
 fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
 RAW_VER="$1"
 shift
 
@@ -61,11 +62,15 @@ if [[ ! -x "$SPARKLE_BIN/generate_keys" ]]; then
 fi
 
 # Read public Ed25519 key from macOS Keychain (never leaves your machine)
-PUB_KEY="$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null | tr -d '[:space:]' || true)"
-if [[ -z "$PUB_KEY" ]]; then
+if ! PUB_KEY_RAW="$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null)"; then
     echo "error: no Sparkle Ed25519 key found in macOS Keychain." >&2
     echo "Run this once to generate one:" >&2
     echo "  $SPARKLE_BIN/generate_keys" >&2
+    exit 1
+fi
+PUB_KEY="$(printf '%s' "$PUB_KEY_RAW" | tr -d '[:space:]')"
+if [[ -z "$PUB_KEY" || "$PUB_KEY" == ERROR* ]]; then
+    echo "error: invalid Sparkle public key from Keychain: '$PUB_KEY'" >&2
     exit 1
 fi
 
@@ -99,6 +104,11 @@ echo "==> Signing Sparkle appcast.xml from macOS Keychain..."
     --link "$RELEASE_LINK" \
     --sparkle-version "$SPARKLE_VERSION"
 
+if ! grep -q 'sparkle:edSignature=' "$STAGE/appcast.xml"; then
+    echo "error: generated appcast.xml is missing sparkle:edSignature! Check Keychain access." >&2
+    exit 1
+fi
+
 cp "$STAGE/appcast.xml" "$ROOT_DIR/dist/appcast.xml"
 
 if ! git -C "$ROOT_DIR" rev-parse "$TAG" >/dev/null 2>&1; then
@@ -107,11 +117,19 @@ fi
 git -C "$ROOT_DIR" push origin HEAD "$TAG"
 
 echo "==> Publishing GitHub Release $TAG..."
-gh release create "$TAG" \
-    "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
-    "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" \
-    "$ROOT_DIR/dist/appcast.xml" \
-    --title "CommandSpace ${TAG}" \
-    --generate-notes
+if gh release view "$TAG" >/dev/null 2>&1; then
+    gh release upload "$TAG" \
+        "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
+        "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" \
+        "$ROOT_DIR/dist/appcast.xml" \
+        --clobber
+else
+    gh release create "$TAG" \
+        "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
+        "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" \
+        "$ROOT_DIR/dist/appcast.xml" \
+        --title "CommandSpace ${TAG}" \
+        --generate-notes
+fi
 
 echo "Released ${TAG}: https://github.com/${REPO_SLUG}/releases/tag/${TAG}"

@@ -14,9 +14,11 @@ SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
 BUNDLE_ARGS=(--fetch-sparkle --sparkle-version "$SPARKLE_VERSION")
 GEN_KEYS="$ROOT_DIR/.cache/sparkle/Sparkle-$SPARKLE_VERSION/bin/generate_keys"
 if [[ -z "${SPARKLE_PUBLIC_ED_KEY:-}" && -x "$GEN_KEYS" ]]; then
-    PUB_KEY="$("$GEN_KEYS" -p 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ -n "$PUB_KEY" ]]; then
-        BUNDLE_ARGS+=(--ed-key "$PUB_KEY")
+    if PUB_KEY_RAW="$("$GEN_KEYS" -p 2>/dev/null)"; then
+        PUB_KEY="$(printf '%s' "$PUB_KEY_RAW" | tr -d '[:space:]')"
+        if [[ -n "$PUB_KEY" && "$PUB_KEY" != ERROR* ]]; then
+            BUNDLE_ARGS+=(--ed-key "$PUB_KEY")
+        fi
     fi
 fi
 "$ROOT_DIR/scripts/bundle.sh" "${BUNDLE_ARGS[@]}"
