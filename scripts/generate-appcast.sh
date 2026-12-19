@@ -72,4 +72,8 @@ CMD+=("$ARTIFACTS_DIR")
 
 echo "Generating signed Sparkle appcast.xml in $ARTIFACTS_DIR..."
 "${CMD[@]}"
+if ! grep -q 'sparkle:edSignature=' "$ARTIFACTS_DIR/appcast.xml"; then
+    echo "error: generated $ARTIFACTS_DIR/appcast.xml is missing sparkle:edSignature! Check Keychain access or --ed-key-file." >&2
+    exit 1
+fi
 echo "Ready: $ARTIFACTS_DIR/appcast.xml"

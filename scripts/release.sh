@@ -4,7 +4,7 @@ set -euo pipefail
 # Build, Sparkle-sign, tag, and publish a GitHub Release locally from macOS.
 #
 # Usage:
-#   scripts/release.sh <version> [--build-number <n>] [--sign <identity>]
+#   scripts/release.sh <version> [--build-number <n>] [--sign <identity>] [--allow-adhoc]
 #
 # Example:
 #   scripts/release.sh 0.1.0
@@ -28,13 +28,15 @@ shift
 VERSION="${RAW_VER#v}"
 TAG="v${VERSION}"
 BUILD_NUMBER=""
-SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+ALLOW_ADHOC=0
 SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build-number) BUILD_NUMBER="$2"; shift 2 ;;
         --sign) SIGN_IDENTITY="$2"; shift 2 ;;
+        --allow-adhoc) ALLOW_ADHOC=1; shift ;;
         --sparkle-version) SPARKLE_VERSION="$2"; shift 2 ;;
         *)
             echo "error: unknown option '$1'" >&2
@@ -42,6 +44,22 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+        | head -n1 || true)"
+    if [[ -z "$SIGN_IDENTITY" ]]; then
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+if [[ "$SIGN_IDENTITY" == "-" && "$ALLOW_ADHOC" -ne 1 ]]; then
+    echo "error: refusing to publish an ad-hoc signed release." >&2
+    echo "Sparkle 2 verifies Apple code signatures across updates and rejects ad-hoc builds (cdhash changes every build)." >&2
+    echo "Install a 'Developer ID Application' certificate in Keychain, pass --sign <identity>, or pass --allow-adhoc to override." >&2
+    exit 1
+fi
 
 if [[ -z "$BUILD_NUMBER" ]]; then
     # Default monotonic build number: git commit count
@@ -104,10 +122,13 @@ echo "==> Signing Sparkle appcast.xml from macOS Keychain..."
     --link "$RELEASE_LINK" \
     --sparkle-version "$SPARKLE_VERSION"
 
-if ! grep -q 'sparkle:edSignature=' "$STAGE/appcast.xml"; then
+ED_SIG="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' "$STAGE/appcast.xml" | head -n1)"
+if [[ -z "$ED_SIG" ]]; then
     echo "error: generated appcast.xml is missing sparkle:edSignature! Check Keychain access." >&2
     exit 1
 fi
+echo "==> Verifying Sparkle EdDSA signature against CommandSpace-${VERSION}.zip..."
+"$SPARKLE_BIN/sign_update" --verify "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" "$ED_SIG"
 
 cp "$STAGE/appcast.xml" "$ROOT_DIR/dist/appcast.xml"
 
@@ -121,8 +142,9 @@ if gh release view "$TAG" >/dev/null 2>&1; then
     gh release upload "$TAG" \
         "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
         "$ROOT_DIR/dist/CommandSpace-${VERSION}.zip" \
-        "$ROOT_DIR/dist/appcast.xml" \
         --clobber
+    # Upload appcast.xml last so clients never see a feed referencing an in-flight archive
+    gh release upload "$TAG" "$ROOT_DIR/dist/appcast.xml" --clobber
 else
     gh release create "$TAG" \
         "$ROOT_DIR/dist/CommandSpace-${VERSION}.dmg" \
@@ -130,6 +152,11 @@ else
         "$ROOT_DIR/dist/appcast.xml" \
         --title "CommandSpace ${TAG}" \
         --generate-notes
+fi
+
+if ! gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx 'appcast.xml'; then
+    echo "error: appcast.xml missing from GitHub Release $TAG after upload!" >&2
+    exit 1
 fi
 
 echo "Released ${TAG}: https://github.com/${REPO_SLUG}/releases/tag/${TAG}"
