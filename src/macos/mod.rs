@@ -29,7 +29,6 @@ use objc2_quartz_core::{
     CATransaction,
 };
 
-use crate::core::frecency::{default_frecency_path, load_frecency, save_frecency};
 use crate::core::{AppEntry, Effect, Event, LaunchTarget, LauncherMachine};
 use crate::macos::hotkey::{register_global_hotkey, HotkeyHandle, HotkeyPreset};
 use crate::rex;
@@ -251,7 +250,6 @@ struct RowLayers {
 
 struct Controller {
     machine: LauncherMachine,
-    frecency_path: Option<PathBuf>,
     panel: Retained<LauncherPanel>,
     root_view: Retained<NSView>,
     header_bg: Retained<CALayer>,
@@ -444,20 +442,6 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
         Effect::LaunchApp(app) => {
             launch_app_direct(&app);
         }
-        Effect::PersistFrecency => {
-            let snapshot = CONTROLLER.with(|cell| {
-                cell.borrow().as_ref().and_then(|ctrl| {
-                    ctrl.frecency_path
-                        .clone()
-                        .map(|p| (p, ctrl.machine.frecency().clone()))
-                })
-            });
-            if let Some((path, map)) = snapshot {
-                std::thread::spawn(move || {
-                    let _ = save_frecency(&path, &map);
-                });
-            }
-        }
     }
 }
 
@@ -611,7 +595,9 @@ impl Controller {
             } else if sel >= self.scroll_offset + MAX_VISIBLE_ROWS {
                 self.scroll_offset = sel + 1 - MAX_VISIBLE_ROWS;
             }
-            if total > MAX_VISIBLE_ROWS && self.scroll_offset + MAX_VISIBLE_ROWS > total {
+            if total <= MAX_VISIBLE_ROWS {
+                self.scroll_offset = 0;
+            } else if self.scroll_offset + MAX_VISIBLE_ROWS > total {
                 self.scroll_offset = total - MAX_VISIBLE_ROWS;
             }
         } else {
@@ -969,7 +955,6 @@ fn build_row_layers(
 fn build_controller(
     mtm: MainThreadMarker,
     machine: LauncherMachine,
-    frecency_path: Option<PathBuf>,
     hotkey: Option<HotkeyHandle>,
     app_count: usize,
 ) -> Controller {
@@ -1096,7 +1081,6 @@ fn build_controller(
 
     Controller {
         machine,
-        frecency_path,
         panel,
         root_view,
         header_bg,
@@ -1134,12 +1118,6 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     let hotkey = register_global_hotkey(preset, on_hotkey_pressed)?;
     let t_hotkey = t0.elapsed();
 
-    let frecency_path = default_frecency_path();
-    let frecency = frecency_path
-        .as_deref()
-        .map(load_frecency)
-        .unwrap_or_default();
-
     let cache_path = default_catalog_cache_path();
     let (initial_apps, had_warm_cache) = match cache_path.as_deref().and_then(load_catalog_cache) {
         Some(cached) => (cached, true),
@@ -1147,11 +1125,11 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     };
     let app_count = initial_apps.len();
     let initial_snapshot = initial_apps.clone();
-    let machine = LauncherMachine::new(initial_apps, 1, frecency);
+    let machine = LauncherMachine::new(initial_apps, 1);
     let prewarm_list: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
     let t_catalog = t0.elapsed();
 
-    let controller = build_controller(mtm, machine, frecency_path, Some(hotkey), app_count);
+    let controller = build_controller(mtm, machine, Some(hotkey), app_count);
     CONTROLLER.with(|cell| {
         *cell.borrow_mut() = Some(controller);
     });
@@ -1233,23 +1211,17 @@ pub fn run_bench() -> Result<(), String> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let t_app = t0.elapsed();
 
-    let frecency_path = default_frecency_path();
-    let frecency = frecency_path
-        .as_deref()
-        .map(load_frecency)
-        .unwrap_or_default();
-
     let cache_path = default_catalog_cache_path();
     let initial_apps = cache_path
         .as_deref()
         .and_then(load_catalog_cache)
         .unwrap_or_else(scan_applications);
     let app_count = initial_apps.len();
-    let machine = LauncherMachine::new(initial_apps, 1, frecency);
+    let machine = LauncherMachine::new(initial_apps, 1);
     let all_apps: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
     let t_catalog = t0.elapsed();
 
-    let controller = build_controller(mtm, machine, frecency_path, None, app_count);
+    let controller = build_controller(mtm, machine, None, app_count);
     CONTROLLER.with(|cell| {
         *cell.borrow_mut() = Some(controller);
     });

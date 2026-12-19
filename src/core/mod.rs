@@ -1,7 +1,6 @@
 pub mod frecency;
 pub mod matcher;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use matcher::{AppEntry, FuzzyRanker, LaunchTarget, RankedMatch};
@@ -48,7 +47,6 @@ pub enum Effect {
     HidePanel { restore_previous_app: bool },
     Render,
     LaunchApp(Arc<AppEntry>),
-    PersistFrecency,
 }
 
 /// 1:1 Rust realization of the TLC-verified state machine in `spec/Launcher.tla`.
@@ -58,7 +56,6 @@ pub struct LauncherMachine {
     query: String,
     results: Vec<RankedMatch>,
     selected_idx: Option<usize>,
-    frecency: HashMap<String, u32>,
     app_catalog: Vec<Arc<AppEntry>>,
     rex_catalog: Vec<Arc<AppEntry>>,
     index_catalog: Vec<Arc<AppEntry>>,
@@ -68,11 +65,7 @@ pub struct LauncherMachine {
 }
 
 impl LauncherMachine {
-    pub fn new(
-        initial_catalog: Vec<AppEntry>,
-        initial_ver: u64,
-        frecency: HashMap<String, u32>,
-    ) -> Self {
+    pub fn new(initial_catalog: Vec<AppEntry>, initial_ver: u64) -> Self {
         let mut catalog: Vec<Arc<AppEntry>> = initial_catalog.into_iter().map(Arc::new).collect();
         catalog.sort_unstable_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id)));
         let machine = Self {
@@ -81,7 +74,6 @@ impl LauncherMachine {
             query: String::new(),
             results: Vec::new(),
             selected_idx: None,
-            frecency,
             app_catalog: catalog.clone(),
             rex_catalog: Vec::new(),
             index_catalog: catalog,
@@ -129,10 +121,6 @@ impl LauncherMachine {
         self.index_ver
     }
 
-    pub fn frecency(&self) -> &HashMap<String, u32> {
-        &self.frecency
-    }
-
     /// Runtime assertion of the core TLA+ safety invariants (`SelectionInBounds`).
     fn assert_invariants(&self) {
         match self.panel {
@@ -159,9 +147,7 @@ impl LauncherMachine {
     }
 
     fn recompute_results_reset_selection(&mut self) {
-        self.results =
-            self.ranker
-                .rank_and_filter(&self.query, &self.index_catalog, &self.frecency);
+        self.results = self.ranker.rank_and_filter(&self.query, &self.index_catalog);
         self.selected_idx = if self.results.is_empty() {
             None
         } else {
@@ -284,11 +270,9 @@ impl LauncherMachine {
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);
                         let old_idx = self.selected_idx;
-                        let new_results = self.ranker.rank_and_filter(
-                            &self.query,
-                            &self.index_catalog,
-                            &self.frecency,
-                        );
+                        let new_results = self
+                            .ranker
+                            .rank_and_filter(&self.query, &self.index_catalog);
                         self.selected_idx =
                             Self::preserve_selection(&old_results, old_idx, &new_results);
                         self.results = new_results;
@@ -305,11 +289,9 @@ impl LauncherMachine {
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);
                         let old_idx = self.selected_idx;
-                        let new_results = self.ranker.rank_and_filter(
-                            &self.query,
-                            &self.index_catalog,
-                            &self.frecency,
-                        );
+                        let new_results = self
+                            .ranker
+                            .rank_and_filter(&self.query, &self.index_catalog);
                         self.selected_idx =
                             Self::preserve_selection(&old_results, old_idx, &new_results);
                         self.results = new_results;
@@ -332,25 +314,15 @@ impl LauncherMachine {
             return Vec::new();
         };
 
-        let persist = !matches!(target.target, LaunchTarget::RexRun { .. });
-        if persist {
-            let entry = self.frecency.entry(target.id.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-
         // TLA+ `LaunchAlwaysHidesPanel`: hide immediately before opening app.
         self.hide_panel();
 
-        let mut effects = vec![
+        vec![
             Effect::HidePanel {
                 restore_previous_app: false,
             },
             Effect::LaunchApp(target),
-        ];
-        if persist {
-            effects.push(Effect::PersistFrecency);
-        }
-        effects
+        ]
     }
 }
 
@@ -381,7 +353,7 @@ mod tests {
 
     #[test]
     fn hotkey_toggles_and_increments_show_epoch() {
-        let mut m = LauncherMachine::new(sample_catalog(), 1, HashMap::new());
+        let mut m = LauncherMachine::new(sample_catalog(), 1);
         assert_eq!(m.panel(), PanelVisibility::Hidden);
 
         let fx = m.handle(Event::HotkeyPressed);
@@ -407,7 +379,7 @@ mod tests {
 
     #[test]
     fn stale_resign_key_cannot_close_fresh_panel() {
-        let mut m = LauncherMachine::new(sample_catalog(), 1, HashMap::new());
+        let mut m = LauncherMachine::new(sample_catalog(), 1);
         m.handle(Event::HotkeyPressed); // epoch 1
         m.handle(Event::Escape); // hidden
         m.handle(Event::HotkeyPressed); // epoch 2
@@ -427,8 +399,8 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_match_and_confirm_updates_frecency_and_hides() {
-        let mut m = LauncherMachine::new(sample_catalog(), 1, HashMap::new());
+    fn fuzzy_match_and_confirm_launches_and_hides_without_reordering() {
+        let mut m = LauncherMachine::new(sample_catalog(), 1);
         m.handle(Event::HotkeyPressed);
         m.handle(Event::QueryChanged("vsc".into()));
 
@@ -437,6 +409,7 @@ mod tests {
 
         let fx = m.handle(Event::Confirm);
         assert_eq!(m.panel(), PanelVisibility::Hidden);
+        assert_eq!(fx.len(), 2);
         assert_eq!(
             fx[0],
             Effect::HidePanel {
@@ -444,15 +417,15 @@ mod tests {
             }
         );
         assert!(matches!(&fx[1], Effect::LaunchApp(a) if a.name == "Visual Studio Code"));
-        assert_eq!(fx[2], Effect::PersistFrecency);
 
+        // Reopening preserves deterministic alphabetical order (no frecency boost).
         m.handle(Event::HotkeyPressed);
-        assert_eq!(m.results()[0].app.name, "Visual Studio Code");
+        assert_eq!(m.results()[0].app.name, "Ghostty");
     }
 
     #[test]
     fn out_of_order_scans_never_regress_index_version() {
-        let mut m = LauncherMachine::new(sample_catalog(), 1, HashMap::new());
+        let mut m = LauncherMachine::new(sample_catalog(), 1);
         m.handle(Event::HotkeyPressed);
 
         let mut newer = sample_catalog();
@@ -475,7 +448,7 @@ mod tests {
 
     #[test]
     fn background_scan_preserves_highlighted_app_and_clamps_on_removal() {
-        let mut m = LauncherMachine::new(sample_catalog(), 1, HashMap::new());
+        let mut m = LauncherMachine::new(sample_catalog(), 1);
         m.handle(Event::HotkeyPressed);
         m.handle(Event::MoveDown); // Safari
         m.handle(Event::MoveDown); // Slack
@@ -505,7 +478,7 @@ mod tests {
 
     #[test]
     fn navigation_wraps_cleanly() {
-        let mut m = LauncherMachine::new(vec![app("Alpha"), app("Beta")], 1, HashMap::new());
+        let mut m = LauncherMachine::new(vec![app("Alpha"), app("Beta")], 1);
         m.handle(Event::HotkeyPressed);
         assert_eq!(m.selected_idx(), Some(0));
         m.handle(Event::MoveUp);
@@ -516,7 +489,7 @@ mod tests {
 
     #[test]
     fn rex_tabs_merge_with_apps_without_clobbering_either_source() {
-        let mut m = LauncherMachine::new(vec![app("Safari"), app("Notes")], 1, HashMap::new());
+        let mut m = LauncherMachine::new(vec![app("Safari"), app("Notes")], 1);
         m.handle(Event::HotkeyPressed);
 
         let rex_tab = AppEntry::new_with_target(
@@ -555,7 +528,7 @@ mod tests {
 
     #[test]
     fn bang_command_autocompletes_rex_panes_and_offers_new_pane() {
-        let mut m = LauncherMachine::new(vec![app("Rex"), app("Safari")], 1, HashMap::new());
+        let mut m = LauncherMachine::new(vec![app("Rex"), app("Safari")], 1);
         let rex_tab = AppEntry::new_with_target(
             "rex:session:1:window:1".into(),
             "Bazel delta".into(),

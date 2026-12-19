@@ -226,7 +226,6 @@ fn shorten_home(path: &Path, home: Option<&Path>) -> String {
 mod tests {
     use super::*;
     use crate::core::FuzzyRanker;
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -246,19 +245,18 @@ mod tests {
     #[test]
     fn fuzzy_query_benchmark_on_real_catalog() {
         let apps: Vec<Arc<AppEntry>> = scan_applications().into_iter().map(Arc::new).collect();
-        let frec = HashMap::new();
         let mut ranker = FuzzyRanker::default();
         let queries = ["", "s", "sa", "saf", "vsc", "term", "gho", "xcode"];
 
         for q in queries {
-            let _ = ranker.rank_and_filter(q, &apps, &frec);
+            let _ = ranker.rank_and_filter(q, &apps);
         }
 
         let iters = 1000;
         let t0 = Instant::now();
         for _ in 0..iters {
             for q in queries {
-                let _ = ranker.rank_and_filter(q, &apps, &frec);
+                let _ = ranker.rank_and_filter(q, &apps);
             }
         }
         let elapsed = t0.elapsed();

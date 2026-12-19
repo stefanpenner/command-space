@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
 
 #[inline]
@@ -16,6 +15,9 @@ fn ascii_alnum_bit(b: u8) -> u64 {
 }
 
 fn compute_name_mask(name: &str) -> u64 {
+    if !name.is_ascii() {
+        return u64::MAX;
+    }
     let mut mask = 0u64;
     for b in name.bytes() {
         mask |= ascii_alnum_bit(b);
@@ -23,20 +25,16 @@ fn compute_name_mask(name: &str) -> u64 {
     mask
 }
 
-/// Computes a sound 64-bit ASCII alphanumeric prefilter mask for a nucleo query.
-/// Returns 0 (disable prefilter) if the query uses nucleo special operators (`!`, `|`, `'`, `^`, `$`)
-/// or non-ASCII characters so semantics stay 100% identical to `Pattern::score`.
+/// Computes a sound 64-bit ASCII alphanumeric prefilter mask for a fuzzy query.
+/// Returns 0 (disable prefilter) if the query contains non-ASCII characters so
+/// Unicode normalization stays identical to `Pattern::score`.
 fn compute_query_mask(query: &str) -> u64 {
     let mut mask = 0u64;
     for b in query.bytes() {
         if !b.is_ascii() {
             return 0;
         }
-        match b {
-            b'!' | b'|' | b'\'' | b'^' | b'$' => return 0,
-            b' ' | b'\t' => {}
-            _ => mask |= ascii_alnum_bit(b),
-        }
+        mask |= ascii_alnum_bit(b);
     }
     mask
 }
@@ -113,26 +111,23 @@ pub struct RankedMatch {
 
 pub struct FuzzyRanker {
     matcher: Matcher,
-    scratch: Vec<(u32, u32, usize)>,
+    scratch: Vec<(u32, usize)>,
 }
 
 impl Default for FuzzyRanker {
     fn default() -> Self {
+        let mut config = Config::DEFAULT;
+        config.prefer_prefix = true;
         Self {
-            matcher: Matcher::new(Config::DEFAULT),
+            matcher: Matcher::new(config),
             scratch: Vec::with_capacity(256),
         }
     }
 }
 
 impl FuzzyRanker {
-    /// Mirrors `RankAndFilter(q, cat, frec)` in `spec/Launcher.tla`.
-    pub fn rank_and_filter(
-        &mut self,
-        query: &str,
-        catalog: &[Arc<AppEntry>],
-        frecency: &HashMap<String, u32>,
-    ) -> Vec<RankedMatch> {
+    /// Filters and ranks `catalog` for `query` using prefix-preferring fuzzy matching.
+    pub fn rank_and_filter(&mut self, query: &str, catalog: &[Arc<AppEntry>]) -> Vec<RankedMatch> {
         let trimmed = query.trim();
         self.scratch.clear();
 
@@ -146,9 +141,9 @@ impl FuzzyRanker {
                 .collect();
 
             let mut out = if cmd.is_empty() {
-                self.rank_slice_empty(&rex_entries, frecency)
+                self.rank_slice_empty(&rex_entries)
             } else {
-                self.rank_slice_fuzzy(cmd, &rex_entries, frecency)
+                self.rank_slice_fuzzy(cmd, &rex_entries)
             };
 
             if !cmd.is_empty() {
@@ -183,84 +178,44 @@ impl FuzzyRanker {
         }
 
         if trimmed.is_empty() {
-            self.rank_slice_empty(catalog, frecency)
+            self.rank_slice_empty(catalog)
         } else {
-            self.rank_slice_fuzzy(trimmed, catalog, frecency)
+            self.rank_slice_fuzzy(trimmed, catalog)
         }
     }
 
-    fn rank_slice_empty(
-        &mut self,
-        catalog: &[Arc<AppEntry>],
-        frecency: &HashMap<String, u32>,
-    ) -> Vec<RankedMatch> {
-        self.scratch.clear();
-        if frecency.is_empty() {
-            return catalog
-                .iter()
-                .map(|app| RankedMatch {
-                    app: Arc::clone(app),
-                    score: 0,
-                })
-                .collect();
-        }
-        for (idx, app) in catalog.iter().enumerate() {
-            if let Some(&frec) = frecency.get(&app.id) {
-                if frec > 0 {
-                    self.scratch.push((frec, frec, idx));
-                }
-            }
-        }
-        self.scratch.sort_unstable_by(|a, b| {
-            let app_a = &catalog[a.2];
-            let app_b = &catalog[b.2];
-            b.1.cmp(&a.1)
-                .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
-                .then_with(|| app_a.id.cmp(&app_b.id))
-        });
-        let mut out = Vec::with_capacity(catalog.len());
-        for &(score, _, idx) in &self.scratch {
-            out.push(RankedMatch {
-                app: Arc::clone(&catalog[idx]),
-                score,
-            });
-        }
-        for app in catalog {
-            if frecency.get(&app.id).copied().unwrap_or(0) == 0 {
-                out.push(RankedMatch {
-                    app: Arc::clone(app),
-                    score: 0,
-                });
-            }
-        }
-        out
+    fn rank_slice_empty(&mut self, catalog: &[Arc<AppEntry>]) -> Vec<RankedMatch> {
+        catalog
+            .iter()
+            .map(|app| RankedMatch {
+                app: Arc::clone(app),
+                score: 0,
+            })
+            .collect()
     }
 
-    fn rank_slice_fuzzy(
-        &mut self,
-        trimmed: &str,
-        catalog: &[Arc<AppEntry>],
-        frecency: &HashMap<String, u32>,
-    ) -> Vec<RankedMatch> {
+    fn rank_slice_fuzzy(&mut self, trimmed: &str, catalog: &[Arc<AppEntry>]) -> Vec<RankedMatch> {
         self.scratch.clear();
         let query_mask = compute_query_mask(trimmed);
-        let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
+        let pattern = Pattern::new(
+            trimmed,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
         for (idx, app) in catalog.iter().enumerate() {
             if (app.ascii_mask & query_mask) != query_mask {
                 continue;
             }
             let haystack = app.name_utf32.slice(..);
             if let Some(match_score) = pattern.score(haystack, &mut self.matcher) {
-                let frec = frecency.get(&app.id).copied().unwrap_or(0);
-                let boosted = match_score.saturating_add(frec.min(64).saturating_mul(6));
-                self.scratch.push((boosted, frec, idx));
+                self.scratch.push((match_score, idx));
             }
         }
         self.scratch.sort_unstable_by(|a, b| {
-            let app_a = &catalog[a.2];
-            let app_b = &catalog[b.2];
+            let app_a = &catalog[a.1];
+            let app_b = &catalog[b.1];
             b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| app_a.name.len().cmp(&app_b.name.len()))
                 .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
                 .then_with(|| app_a.id.cmp(&app_b.id))
@@ -268,10 +223,97 @@ impl FuzzyRanker {
 
         self.scratch
             .iter()
-            .map(|&(score, _, idx)| RankedMatch {
+            .map(|&(score, idx)| RankedMatch {
                 app: Arc::clone(&catalog[idx]),
                 score,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> Arc<AppEntry> {
+        let path = PathBuf::from(format!("/Applications/{name}.app"));
+        Arc::new(AppEntry::new(
+            path.to_string_lossy().into_owned(),
+            name.to_string(),
+            path,
+            "/Applications".to_string(),
+        ))
+    }
+
+    #[test]
+    fn prefix_match_outranks_shorter_second_word_match() {
+        let catalog = vec![app("Keychain Access"), app("Activity Monitor")];
+        let mut ranker = FuzzyRanker::default();
+        let results = ranker.rank_and_filter("ac", &catalog);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].app.name, "Activity Monitor");
+        assert_eq!(results[1].app.name, "Keychain Access");
+        assert!(results[0].score > results[1].score);
+    }
+
+    #[test]
+    fn shorter_prefix_match_wins_tie() {
+        let catalog = vec![app("Safari Technology Preview"), app("Safari")];
+        let mut ranker = FuzzyRanker::default();
+        let results = ranker.rank_and_filter("saf", &catalog);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].app.name, "Safari");
+        assert_eq!(results[1].app.name, "Safari Technology Preview");
+    }
+
+    #[test]
+    fn case_insensitive_matching_for_capitalized_and_caps_lock_queries() {
+        let catalog = vec![
+            app("zoom.us"),
+            app("Visual Studio Code"),
+            app("Keychain Access"),
+            app("Activity Monitor"),
+        ];
+        let mut ranker = FuzzyRanker::default();
+
+        let zoom = ranker.rank_and_filter("Zoom", &catalog);
+        assert_eq!(zoom.len(), 1);
+        assert_eq!(zoom[0].app.name, "zoom.us");
+
+        let vsc = ranker.rank_and_filter("Vsc", &catalog);
+        assert_eq!(vsc.len(), 1);
+        assert_eq!(vsc[0].app.name, "Visual Studio Code");
+
+        let ac = ranker.rank_and_filter("AC", &catalog);
+        assert_eq!(ac.len(), 3);
+        assert_eq!(ac[0].app.name, "Activity Monitor");
+        assert_eq!(ac[1].app.name, "Keychain Access");
+        assert_eq!(ac[2].app.name, "Visual Studio Code");
+    }
+
+    #[test]
+    fn accented_names_match_ascii_queries() {
+        let catalog = vec![app("Café"), app("Calendar")];
+        let mut ranker = FuzzyRanker::default();
+        let results = ranker.rank_and_filter("cafe", &catalog);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].app.name, "Café");
+    }
+
+    #[test]
+    fn punctuation_is_matched_literally_not_as_fzf_operators() {
+        let catalog = vec![app("foo !bar"), app("can't stop")];
+        let mut ranker = FuzzyRanker::default();
+
+        let bang = ranker.rank_and_filter("foo !bar", &catalog);
+        assert_eq!(bang.len(), 1);
+        assert_eq!(bang[0].app.name, "foo !bar");
+
+        let quote = ranker.rank_and_filter("can't", &catalog);
+        assert_eq!(quote.len(), 1);
+        assert_eq!(quote[0].app.name, "can't stop");
     }
 }
