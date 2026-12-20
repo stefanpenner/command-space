@@ -11,25 +11,33 @@ use std::time::{Duration, Instant};
 use dispatch2::DispatchQueue;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
-    NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
-    NSResponder, NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace, NSWorkspaceOpenConfiguration,
+    NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFloatingWindowLevel,
+    NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSPanel, NSResponder,
+    NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSDate, NSNotification, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSDate, NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSRunLoop, NSSize,
+    NSString, NSURL,
+};
 use objc2_quartz_core::{
     kCAAlignmentRight, kCAGravityResizeAspect, kCATruncationEnd, CALayer, CATextLayer,
     CATransaction,
 };
 
-use crate::core::{AppEntry, Effect, Event, LaunchTarget, LauncherMachine};
+use crate::core::priority::{default_priority_path, load_priorities, save_priorities};
+use crate::core::{
+    utf16_match_ranges, AppEntry, Effect, Event, LaunchTarget, LauncherMachine, PanelVisibility,
+};
 use crate::macos::hotkey::{register_global_hotkey, HotkeyHandle, HotkeyPreset};
 use crate::rex;
 use crate::scanner::{
@@ -46,6 +54,8 @@ const ROW_HEIGHT: f64 = 38.0;
 const ICON_SIZE: f64 = 20.0;
 const MAX_VISIBLE_ROWS: usize = 8;
 const CORNER_RADIUS: f64 = 12.0;
+const KEYCODE_DOWN_ARROW: u16 = 125;
+const KEYCODE_UP_ARROW: u16 = 126;
 
 fn rgb(r: u8, g: u8, b: u8, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(
@@ -62,6 +72,167 @@ fn white(a: f64) -> Retained<NSColor> {
 
 fn cg_rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+}
+
+fn format_priority(priority: i32) -> String {
+    if priority > 0 {
+        format!("+{priority}")
+    } else {
+        priority.to_string()
+    }
+}
+
+fn row_index_at_point(pt: NSPoint) -> Option<usize> {
+    CONTROLLER.with(|cell| {
+        let borrow = cell.try_borrow().ok()?;
+        let ctrl = borrow.as_ref()?;
+        let list_top = ctrl.last_height - HEADER_HEIGHT - DIVIDER_HEIGHT - LIST_PADDING;
+        if pt.y > list_top || pt.y < LIST_PADDING {
+            return None;
+        }
+        let row_idx = ((list_top - pt.y) / ROW_STRIDE).floor() as usize;
+        let total_visible = ctrl.machine.results().len().min(MAX_VISIBLE_ROWS);
+        if row_idx < total_visible {
+            Some(ctrl.scroll_offset + row_idx)
+        } else {
+            None
+        }
+    })
+}
+
+fn show_row_context_menu(mtm: MainThreadMarker, event: &NSEvent, abs_idx: usize) {
+    let info = CONTROLLER.with(|cell| {
+        let borrow = cell.try_borrow().ok()?;
+        let ctrl = borrow.as_ref()?;
+        let results = ctrl.machine.results();
+        let matched = results.get(abs_idx)?;
+        if matches!(matched.app.target, LaunchTarget::RexRun { .. }) {
+            return None;
+        }
+        let top_priority = results.first().map(|r| r.priority).unwrap_or(0);
+        Some((
+            matched.app.id.clone(),
+            matched.app.name.clone(),
+            matched.priority,
+            top_priority,
+            ctrl.root_view.clone(),
+            ctrl._delegate.clone(),
+            ctrl.active_show_epoch,
+        ))
+    });
+
+    let Some((id, name, current_priority, top_priority, root_view, delegate, show_epoch)) = info
+    else {
+        return;
+    };
+
+    dispatch_event(mtm, Event::SelectRow(abs_idx));
+
+    let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Priority"));
+    menu.setAutoenablesItems(false);
+
+    let header_title = format!("{name}  (Priority: {})", format_priority(current_priority));
+    let header_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(&header_title),
+            None,
+            &NSString::from_str(""),
+        )
+    };
+    header_item.setEnabled(false);
+    menu.addItem(&header_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let delegate_obj: &AnyObject = &delegate;
+    let ns_id = NSString::from_str(&id);
+    let ns_id_obj: &AnyObject = unsafe { &*(Retained::as_ptr(&ns_id) as *const AnyObject) };
+    let add_priority_item =
+        |title: &str, target_priority: i32, enabled: bool, key_equiv: &str, mods: NSEventModifierFlags| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(title),
+                    Some(sel!(contextMenuSetPriority:)),
+                    &NSString::from_str(key_equiv),
+                )
+            };
+            if !key_equiv.is_empty() {
+                item.setKeyEquivalentModifierMask(mods);
+            }
+            unsafe {
+                item.setTarget(Some(delegate_obj));
+                item.setRepresentedObject(Some(ns_id_obj));
+            }
+            item.setTag(target_priority as isize);
+            item.setEnabled(enabled);
+            menu.addItem(&item);
+        };
+
+    let make_first_prio = if top_priority < 0 {
+        0
+    } else {
+        top_priority.saturating_add(1)
+    };
+    add_priority_item(
+        "Make First",
+        make_first_prio,
+        abs_idx > 0,
+        "",
+        NSEventModifierFlags::empty(),
+    );
+    add_priority_item(
+        "Increase Priority (+1)",
+        current_priority.saturating_add(1),
+        current_priority < i32::MAX,
+        "\u{F700}",
+        NSEventModifierFlags::Option,
+    );
+    add_priority_item(
+        "Decrease Priority (-1)",
+        current_priority.saturating_sub(1),
+        current_priority > i32::MIN,
+        "\u{F701}",
+        NSEventModifierFlags::Option,
+    );
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_priority_item(
+        "Reset Priority",
+        0,
+        current_priority != 0,
+        "",
+        NSEventModifierFlags::empty(),
+    );
+
+    CONTEXT_MENU_OPEN.with(|flag| flag.set(true));
+
+    NSMenu::popUpContextMenu_withEvent_forView(&menu, event, &root_view);
+
+    CONTEXT_MENU_OPEN.with(|flag| flag.set(false));
+
+    // Restore key focus to the launcher if the user stayed in our app; otherwise
+    // dismiss cleanly if they clicked into another application while the menu was open.
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isActive() {
+        let handles = CONTROLLER.with(|cell| {
+            let borrow = cell.try_borrow().ok()?;
+            let ctrl = borrow.as_ref()?;
+            if ctrl.machine.panel() == PanelVisibility::Visible {
+                Some((ctrl.panel.clone(), ctrl.search_field.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((panel, search_field)) = handles {
+            panel.makeKeyAndOrderFront(None);
+            if search_field.currentEditor().is_none() {
+                let _ = panel.makeFirstResponder(Some(&search_field));
+            }
+        }
+    } else {
+        dispatch_event(mtm, Event::ResignKey { show_epoch });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -94,27 +265,51 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let pt = event.locationInWindow();
-            let clicked_idx = CONTROLLER.with(|cell| {
-                let borrow = cell.try_borrow().ok()?;
-                let ctrl = borrow.as_ref()?;
-                let list_top = ctrl.last_height - HEADER_HEIGHT - DIVIDER_HEIGHT - LIST_PADDING;
-                if pt.y > list_top || pt.y < LIST_PADDING {
-                    return None;
-                }
-                let row_idx = ((list_top - pt.y) / ROW_STRIDE).floor() as usize;
-                let total_visible = ctrl.machine.results().len().min(MAX_VISIBLE_ROWS);
-                if row_idx < total_visible {
-                    Some(ctrl.scroll_offset + row_idx)
-                } else {
-                    None
-                }
-            });
-            if let Some(abs_idx) = clicked_idx {
+            if let Some(abs_idx) = row_index_at_point(pt) {
                 let mtm = MainThreadMarker::from(self);
-                dispatch_event(mtm, Event::SelectAndConfirm(abs_idx));
+                if event.modifierFlags().contains(NSEventModifierFlags::Control) {
+                    show_row_context_menu(mtm, event, abs_idx);
+                } else {
+                    dispatch_event(mtm, Event::SelectAndConfirm(abs_idx));
+                }
                 return;
             }
             unsafe { objc2::msg_send![super(self), mouseDown: event] }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let pt = event.locationInWindow();
+            if let Some(abs_idx) = row_index_at_point(pt) {
+                let mtm = MainThreadMarker::from(self);
+                show_row_context_menu(mtm, event, abs_idx);
+                return;
+            }
+            unsafe { objc2::msg_send![super(self), rightMouseDown: event] }
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event.r#type() == NSEventType::KeyDown && !CONTEXT_MENU_OPEN.with(|f| f.get()) {
+                let mods = event.modifierFlags()
+                    & (NSEventModifierFlags::Command
+                        | NSEventModifierFlags::Shift
+                        | NSEventModifierFlags::Option
+                        | NSEventModifierFlags::Control);
+                if mods == NSEventModifierFlags::Option {
+                    let delta = match event.keyCode() {
+                        KEYCODE_UP_ARROW => Some(1),
+                        KEYCODE_DOWN_ARROW => Some(-1),
+                        _ => None,
+                    };
+                    if let Some(d) = delta {
+                        let mtm = MainThreadMarker::from(self);
+                        dispatch_event(mtm, Event::AdjustSelectedPriority(d));
+                        return;
+                    }
+                }
+            }
+            unsafe { objc2::msg_send![super(self), sendEvent: event] }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -176,6 +371,9 @@ define_class!(
     unsafe impl NSWindowDelegate for LauncherDelegate {
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
+            if CONTEXT_MENU_OPEN.with(|flag| flag.get()) {
+                return;
+            }
             let mtm = MainThreadMarker::from(self);
             let resign_info = CONTROLLER.with(|cell| {
                 let borrow = cell.try_borrow().ok()?;
@@ -188,6 +386,22 @@ define_class!(
             if let Some(show_epoch) = resign_info {
                 dispatch_event(mtm, Event::ResignKey { show_epoch });
             }
+        }
+    }
+
+    impl LauncherDelegate {
+        #[unsafe(method(contextMenuSetPriority:))]
+        fn context_menu_set_priority(&self, sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            let Some(rep) = sender.representedObject() else {
+                return;
+            };
+            let Ok(ns_id) = rep.downcast::<NSString>() else {
+                return;
+            };
+            let id = ns_id.to_string();
+            let priority = sender.tag() as i32;
+            dispatch_event(mtm, Event::SetPriority { id, priority });
         }
     }
 
@@ -241,7 +455,7 @@ struct RowLayers {
     icon: Retained<CALayer>,
     title: Retained<CATextLayer>,
     subtitle: Retained<CATextLayer>,
-    displayed_key: Option<(String, String, String)>,
+    displayed_key: Option<(String, String, String, Vec<u32>, i32)>,
     displayed_has_icon: bool,
     displayed_selected: bool,
     displayed_visible: bool,
@@ -260,11 +474,16 @@ struct Controller {
     selection_pill_visible: bool,
     selection_pill_y: f64,
     rows: Vec<RowLayers>,
+    title_base_font: Retained<NSFont>,
+    title_match_font: Retained<NSFont>,
+    title_dim_color: Retained<NSColor>,
+    title_match_color: Retained<NSColor>,
     _delegate: Retained<LauncherDelegate>,
     _hotkey: Option<HotkeyHandle>,
     previous_app: Option<Retained<NSRunningApplication>>,
     icon_cache: HashMap<PathBuf, Retained<CGImage>>,
     label_cache: HashMap<(String, String, String), (Retained<NSString>, Retained<NSString>)>,
+    attr_title_cache: HashMap<(String, Vec<u32>), Retained<NSMutableAttributedString>>,
     empty_str: Retained<NSString>,
     active_show_epoch: u64,
     scroll_offset: usize,
@@ -279,6 +498,7 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
     static PENDING_EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static DISPATCHING: Cell<bool> = const { Cell::new(false) };
+    static CONTEXT_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 static SCAN_VERSION: AtomicU64 = AtomicU64::new(1);
@@ -443,6 +663,13 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
         Effect::LaunchApp(app) => {
             launch_app_direct(&app);
         }
+        Effect::SavePriorities(priorities) => {
+            if let Some(path) = default_priority_path() {
+                std::thread::spawn(move || {
+                    let _ = save_priorities(&path, &priorities);
+                });
+            }
+        }
     }
 }
 
@@ -584,6 +811,47 @@ impl Controller {
         added_any
     }
 
+    fn build_highlighted_title(
+        &self,
+        name: &str,
+        matched_indices: &[u32],
+    ) -> Retained<NSMutableAttributedString> {
+        let ns_name = NSString::from_str(name);
+        let attr = NSMutableAttributedString::initWithString(
+            NSMutableAttributedString::alloc(),
+            &ns_name,
+        );
+        let full_len = name.encode_utf16().count();
+        let full_range = NSRange::new(0, full_len);
+        unsafe {
+            let base_font_obj: &AnyObject =
+                &*(Retained::as_ptr(&self.title_base_font) as *const AnyObject);
+            let dim_color_obj: &AnyObject =
+                &*(Retained::as_ptr(&self.title_dim_color) as *const AnyObject);
+            attr.addAttribute_value_range(NSFontAttributeName, base_font_obj, full_range);
+            attr.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                dim_color_obj,
+                full_range,
+            );
+
+            let match_font_obj: &AnyObject =
+                &*(Retained::as_ptr(&self.title_match_font) as *const AnyObject);
+            let match_color_obj: &AnyObject =
+                &*(Retained::as_ptr(&self.title_match_color) as *const AnyObject);
+            for (loc, len) in utf16_match_ranges(name, matched_indices) {
+                let range = NSRange::new(loc, len);
+                attr.addAttribute_value_range(NSFontAttributeName, match_font_obj, range);
+                attr.addAttribute_value_range(
+                    NSForegroundColorAttributeName,
+                    match_color_obj,
+                    range,
+                );
+            }
+        }
+        attr
+    }
+
     fn render(&mut self, _mtm: MainThreadMarker) {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -654,7 +922,11 @@ impl Controller {
         for i in 0..MAX_VISIBLE_ROWS {
             let abs_idx = self.scroll_offset + i;
             if i < visible_count {
-                let app = &self.machine.results()[abs_idx].app;
+                let (app, priority) = {
+                    let matched = &self.machine.results()[abs_idx];
+                    (Arc::clone(&matched.app), matched.priority)
+                };
+                let matched_indices = self.machine.match_indices_for(&app);
                 let is_selected = selected == Some(abs_idx);
                 let row_top = height
                     - HEADER_HEIGHT
@@ -668,8 +940,12 @@ impl Controller {
                 }
 
                 let needs_content = match &self.rows[i].displayed_key {
-                    Some((id, name, sub)) => {
-                        id != &app.id || name != &app.name || sub != &app.subtitle
+                    Some((id, name, sub, indices, prio)) => {
+                        id != &app.id
+                            || name != &app.name
+                            || sub != &app.subtitle
+                            || indices != &matched_indices
+                            || *prio != priority
                     }
                     None => true,
                 };
@@ -681,7 +957,7 @@ impl Controller {
                 let needs_sel = needs_vis || self.rows[i].displayed_selected != is_selected;
 
                 if cached_icon.is_none() {
-                    missing_icons.push(Arc::clone(app));
+                    missing_icons.push(Arc::clone(&app));
                 }
 
                 if needs_vis {
@@ -709,24 +985,57 @@ impl Controller {
                 }
 
                 if needs_content {
-                    let key = (app.id.clone(), app.name.clone(), app.subtitle.clone());
-                    let (title_str, sub_str) = self
+                    let display_subtitle = if priority > 0 {
+                        format!("↑{priority} · {}", app.subtitle)
+                    } else if priority < 0 {
+                        format!("↓{} · {}", priority.unsigned_abs(), app.subtitle)
+                    } else {
+                        app.subtitle.clone()
+                    };
+
+                    let label_key = (app.id.clone(), app.name.clone(), display_subtitle);
+                    let (plain_title, sub_str) = self
                         .label_cache
-                        .entry(key.clone())
+                        .entry(label_key.clone())
                         .or_insert_with(|| {
                             (
                                 NSString::from_str(&app.name),
-                                NSString::from_str(&app.subtitle),
+                                NSString::from_str(&label_key.2),
                             )
                         });
-                    let row = &mut self.rows[i];
-                    unsafe {
-                        let t_obj: &AnyObject = &*(Retained::as_ptr(title_str) as *const AnyObject);
-                        let s_obj: &AnyObject = &*(Retained::as_ptr(sub_str) as *const AnyObject);
-                        row.title.setString(Some(t_obj));
-                        row.subtitle.setString(Some(s_obj));
+                    let sub_ptr = Retained::as_ptr(sub_str);
+
+                    if matched_indices.is_empty() {
+                        let t_ptr = Retained::as_ptr(plain_title);
+                        let row = &mut self.rows[i];
+                        unsafe {
+                            row.title.setString(Some(&*(t_ptr as *const AnyObject)));
+                            row.subtitle.setString(Some(&*(sub_ptr as *const AnyObject)));
+                        }
+                    } else {
+                        if self.attr_title_cache.len() > 512 {
+                            self.attr_title_cache.clear();
+                        }
+                        let attr_key = (app.name.clone(), matched_indices.clone());
+                        if !self.attr_title_cache.contains_key(&attr_key) {
+                            let built = self.build_highlighted_title(&app.name, &matched_indices);
+                            self.attr_title_cache.insert(attr_key.clone(), built);
+                        }
+                        let attr_ptr = Retained::as_ptr(&self.attr_title_cache[&attr_key]);
+                        let row = &mut self.rows[i];
+                        unsafe {
+                            row.title.setString(Some(&*(attr_ptr as *const AnyObject)));
+                            row.subtitle.setString(Some(&*(sub_ptr as *const AnyObject)));
+                        }
                     }
-                    row.displayed_key = Some(key);
+
+                    self.rows[i].displayed_key = Some((
+                        app.id.clone(),
+                        app.name.clone(),
+                        app.subtitle.clone(),
+                        matched_indices,
+                        priority,
+                    ));
                 }
 
                 let row = &mut self.rows[i];
@@ -1053,6 +1362,10 @@ fn build_controller(
     let fg = rgb(244, 244, 246, 1.0);
     let sub_color = rgb(161, 164, 178, 0.9);
     let title_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
+    let title_base_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightRegular });
+    let title_match_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightSemibold });
+    let title_dim_color = rgb(194, 198, 212, 1.0);
+    let title_match_color = rgb(246, 198, 104, 1.0);
     let sub_font =
         NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
 
@@ -1093,11 +1406,16 @@ fn build_controller(
         selection_pill_visible: false,
         selection_pill_y: -1.0,
         rows,
+        title_base_font,
+        title_match_font,
+        title_dim_color,
+        title_match_color,
         _delegate: delegate,
         _hotkey: hotkey,
         previous_app: None,
         icon_cache: HashMap::with_capacity(app_count),
         label_cache: HashMap::with_capacity(app_count),
+        attr_title_cache: HashMap::with_capacity(64),
         empty_str: NSString::from_str(""),
         active_show_epoch: 0,
         scroll_offset: 0,
@@ -1127,7 +1445,11 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     };
     let app_count = initial_apps.len();
     let initial_snapshot = initial_apps.clone();
-    let machine = LauncherMachine::new(initial_apps, 1);
+    let initial_priorities = default_priority_path()
+        .as_deref()
+        .map(load_priorities)
+        .unwrap_or_default();
+    let machine = LauncherMachine::with_priorities(initial_apps, 1, initial_priorities);
     let prewarm_list: Vec<Arc<AppEntry>> = machine.catalog().to_vec();
     let t_catalog = t0.elapsed();
 

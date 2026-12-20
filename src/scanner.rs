@@ -246,17 +246,18 @@ mod tests {
     fn fuzzy_query_benchmark_on_real_catalog() {
         let apps: Vec<Arc<AppEntry>> = scan_applications().into_iter().map(Arc::new).collect();
         let mut ranker = FuzzyRanker::default();
+        let empty_priorities = std::collections::HashMap::new();
         let queries = ["", "s", "sa", "saf", "vsc", "term", "gho", "xcode"];
 
         for q in queries {
-            let _ = ranker.rank_and_filter(q, &apps);
+            let _ = ranker.rank_and_filter(q, &apps, &empty_priorities);
         }
 
         let iters = 1000;
         let t0 = Instant::now();
         for _ in 0..iters {
             for q in queries {
-                let _ = ranker.rank_and_filter(q, &apps);
+                let _ = ranker.rank_and_filter(q, &apps, &empty_priorities);
             }
         }
         let elapsed = t0.elapsed();

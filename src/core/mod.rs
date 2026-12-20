@@ -1,9 +1,11 @@
 pub mod frecency;
 pub mod matcher;
+pub mod priority;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use matcher::{AppEntry, FuzzyRanker, LaunchTarget, RankedMatch};
+pub use matcher::{utf16_match_ranges, AppEntry, FuzzyRanker, LaunchTarget, RankedMatch};
 
 /// Panel visibility from `spec/Launcher.tla` (`panel \in {"Hidden", "Visible"}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,12 @@ pub enum Event {
     MoveUp,
     /// Direct row click followed by confirm
     SelectAndConfirm(usize),
+    /// Select a row without confirming launch (e.g. when opening its context menu)
+    SelectRow(usize),
+    /// Adjust user priority for an entry (0 resets to default)
+    SetPriority { id: String, priority: i32 },
+    /// Adjust user priority for the currently selected entry by a signed delta (e.g. +1 / -1)
+    AdjustSelectedPriority(i32),
     /// `ConfirmLaunch`
     Confirm,
     /// `ApplyScan(s)` from background filesystem scanner
@@ -47,6 +55,7 @@ pub enum Effect {
     HidePanel { restore_previous_app: bool },
     Render,
     LaunchApp(Arc<AppEntry>),
+    SavePriorities(HashMap<String, i32>),
 }
 
 /// 1:1 Rust realization of the TLC-verified state machine in `spec/Launcher.tla`.
@@ -61,11 +70,21 @@ pub struct LauncherMachine {
     index_catalog: Vec<Arc<AppEntry>>,
     index_ver: u64,
     rex_ver: u64,
+    priorities: HashMap<String, i32>,
     ranker: FuzzyRanker,
 }
 
 impl LauncherMachine {
     pub fn new(initial_catalog: Vec<AppEntry>, initial_ver: u64) -> Self {
+        Self::with_priorities(initial_catalog, initial_ver, HashMap::new())
+    }
+
+    pub fn with_priorities(
+        initial_catalog: Vec<AppEntry>,
+        initial_ver: u64,
+        mut priorities: HashMap<String, i32>,
+    ) -> Self {
+        priorities.retain(|id, prio| !id.is_empty() && *prio != 0);
         let mut catalog: Vec<Arc<AppEntry>> = initial_catalog.into_iter().map(Arc::new).collect();
         catalog.sort_unstable_by(|a, b| a.name_lower.cmp(&b.name_lower).then_with(|| a.id.cmp(&b.id)));
         let machine = Self {
@@ -79,6 +98,7 @@ impl LauncherMachine {
             index_catalog: catalog,
             index_ver: initial_ver,
             rex_ver: 0,
+            priorities,
             ranker: FuzzyRanker::default(),
         };
         machine.assert_invariants();
@@ -121,6 +141,18 @@ impl LauncherMachine {
         self.index_ver
     }
 
+    pub fn priority_of(&self, id: &str) -> i32 {
+        self.priorities.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn priorities(&self) -> &HashMap<String, i32> {
+        &self.priorities
+    }
+
+    pub fn match_indices_for(&mut self, entry: &AppEntry) -> Vec<u32> {
+        self.ranker.match_indices(&self.query, entry)
+    }
+
     /// Runtime assertion of the core TLA+ safety invariants (`SelectionInBounds`).
     fn assert_invariants(&self) {
         match self.panel {
@@ -147,7 +179,9 @@ impl LauncherMachine {
     }
 
     fn recompute_results_reset_selection(&mut self) {
-        self.results = self.ranker.rank_and_filter(&self.query, &self.index_catalog);
+        self.results =
+            self.ranker
+                .rank_and_filter(&self.query, &self.index_catalog, &self.priorities);
         self.selected_idx = if self.results.is_empty() {
             None
         } else {
@@ -255,6 +289,32 @@ impl LauncherMachine {
                 }
             }
 
+            Event::SelectRow(idx) => {
+                if self.panel == PanelVisibility::Visible
+                    && idx < self.results.len()
+                    && self.selected_idx != Some(idx)
+                {
+                    self.selected_idx = Some(idx);
+                    effects.push(Effect::Render);
+                }
+            }
+
+            Event::SetPriority { id, priority } => {
+                effects.extend(self.apply_priority(&id, priority));
+            }
+
+            Event::AdjustSelectedPriority(delta) => {
+                if self.panel == PanelVisibility::Visible && delta != 0 {
+                    if let Some(matched) = self.selected_idx.and_then(|i| self.results.get(i)) {
+                        if !matches!(matched.app.target, LaunchTarget::RexRun { .. }) {
+                            let id = matched.app.id.clone();
+                            let next_priority = matched.priority.saturating_add(delta);
+                            effects.extend(self.apply_priority(&id, next_priority));
+                        }
+                    }
+                }
+            }
+
             Event::Confirm => {
                 if self.panel == PanelVisibility::Visible {
                     effects.extend(self.confirm_selected());
@@ -270,9 +330,11 @@ impl LauncherMachine {
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);
                         let old_idx = self.selected_idx;
-                        let new_results = self
-                            .ranker
-                            .rank_and_filter(&self.query, &self.index_catalog);
+                        let new_results = self.ranker.rank_and_filter(
+                            &self.query,
+                            &self.index_catalog,
+                            &self.priorities,
+                        );
                         self.selected_idx =
                             Self::preserve_selection(&old_results, old_idx, &new_results);
                         self.results = new_results;
@@ -289,9 +351,11 @@ impl LauncherMachine {
                     if self.panel == PanelVisibility::Visible {
                         let old_results = std::mem::take(&mut self.results);
                         let old_idx = self.selected_idx;
-                        let new_results = self
-                            .ranker
-                            .rank_and_filter(&self.query, &self.index_catalog);
+                        let new_results = self.ranker.rank_and_filter(
+                            &self.query,
+                            &self.index_catalog,
+                            &self.priorities,
+                        );
                         self.selected_idx =
                             Self::preserve_selection(&old_results, old_idx, &new_results);
                         self.results = new_results;
@@ -303,6 +367,38 @@ impl LauncherMachine {
 
         debug_assert!(self.index_ver >= prev_ver);
         self.assert_invariants();
+        effects
+    }
+
+    fn apply_priority(&mut self, id: &str, priority: i32) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if id.is_empty() {
+            return effects;
+        }
+        let prev = self.priority_of(id);
+        if prev != priority {
+            if priority == 0 {
+                self.priorities.remove(id);
+            } else {
+                self.priorities.insert(id.to_string(), priority);
+            }
+            if self.panel == PanelVisibility::Visible {
+                let old_results = std::mem::take(&mut self.results);
+                let old_idx = self.selected_idx;
+                let new_results = self.ranker.rank_and_filter(
+                    &self.query,
+                    &self.index_catalog,
+                    &self.priorities,
+                );
+                self.selected_idx = new_results
+                    .iter()
+                    .position(|r| r.app.id == id)
+                    .or_else(|| Self::preserve_selection(&old_results, old_idx, &new_results));
+                self.results = new_results;
+                effects.push(Effect::Render);
+            }
+            effects.push(Effect::SavePriorities(self.priorities.clone()));
+        }
         effects
     }
 
@@ -583,5 +679,85 @@ mod tests {
             &fx[1],
             Effect::LaunchApp(a) if matches!(&a.target, LaunchTarget::RexRun { command, .. } if command == "agy")
         ));
+    }
+
+    #[test]
+    fn set_priority_reorders_live_results_and_tracks_adjusted_entry() {
+        let mut m = LauncherMachine::new(
+            vec![
+                app("Chrome Remote Desktop"),
+                app("Chrome Remote Desktop Host Uninstaller"),
+                app("Google Chrome"),
+                app("Chirp"),
+            ],
+            1,
+        );
+        m.handle(Event::HotkeyPressed);
+        m.handle(Event::QueryChanged("chr".into()));
+        assert_eq!(m.results()[0].app.name, "Chrome Remote Desktop");
+
+        let chrome_id = m
+            .results()
+            .iter()
+            .find(|r| r.app.name == "Google Chrome")
+            .unwrap()
+            .app
+            .id
+            .clone();
+
+        let fx = m.handle(Event::SetPriority {
+            id: chrome_id.clone(),
+            priority: 1,
+        });
+        assert_eq!(m.results()[0].app.name, "Google Chrome");
+        assert_eq!(m.selected_idx(), Some(0));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Render)));
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::SavePriorities(map) if map.get(&chrome_id) == Some(&1))));
+
+        // Resetting back to 0 restores default fuzzy order and removes from map.
+        let fx_reset = m.handle(Event::SetPriority {
+            id: chrome_id.clone(),
+            priority: 0,
+        });
+        assert_eq!(m.results()[0].app.name, "Chrome Remote Desktop");
+        assert!(fx_reset
+            .iter()
+            .any(|e| matches!(e, Effect::SavePriorities(map) if !map.contains_key(&chrome_id))));
+    }
+
+    #[test]
+    fn adjust_selected_priority_moves_highlighted_entry_up_and_down() {
+        let mut m = LauncherMachine::new(
+            vec![
+                app("Chrome Remote Desktop"),
+                app("Chrome Remote Desktop Host Uninstaller"),
+                app("Google Chrome"),
+                app("Chirp"),
+            ],
+            1,
+        );
+        m.handle(Event::HotkeyPressed);
+        m.handle(Event::QueryChanged("chr".into()));
+
+        // Navigate down to Google Chrome (index 2).
+        m.handle(Event::MoveDown);
+        m.handle(Event::MoveDown);
+        assert_eq!(m.results()[m.selected_idx().unwrap()].app.name, "Google Chrome");
+
+        // Option+Up (+1) promotes Google Chrome straight to #1 and keeps it selected.
+        let fx = m.handle(Event::AdjustSelectedPriority(1));
+        assert_eq!(m.selected_idx(), Some(0));
+        assert_eq!(m.results()[0].app.name, "Google Chrome");
+        assert_eq!(m.results()[0].priority, 1);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Render)));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePriorities(_))));
+
+        // Option+Down (-1) returns it to 0 and keeps it selected in its original spot.
+        m.handle(Event::AdjustSelectedPriority(-1));
+        assert_eq!(m.results()[m.selected_idx().unwrap()].app.name, "Google Chrome");
+        assert_eq!(m.results()[m.selected_idx().unwrap()].priority, 0);
+        assert_eq!(m.results()[0].app.name, "Chrome Remote Desktop");
     }
 }

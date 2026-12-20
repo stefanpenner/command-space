@@ -79,6 +79,7 @@ Remove with `./scripts/uninstall.sh`.
 | Type anything | Fuzzy-filter installed apps & Rex tabs |
 | `!<query>` | Filter existing Rex tabs/panes or open a new Rex pane running `<query>` (e.g. `!agy`) |
 | `↑` / `↓`, `Tab` / `Shift+Tab`, `Ctrl+P` / `Ctrl+N` | Move selection |
+| `Option+↑` / `Option+↓` or right-click row | Adjust entry priority (boost, demote, make first, reset) |
 | `Enter` or click | Open selected app |
 | `Esc` or click outside | Dismiss |
 | `Cmd+A` / `C` / `V` / `X` / `Z` | Standard input editing |
