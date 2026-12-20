@@ -43,6 +43,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
+    "block2",
 ] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGImage"] }

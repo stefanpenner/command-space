@@ -19,7 +19,7 @@ use objc2_app_kit::{
     NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSMenu, NSMenuItem, NSPanel,
     NSResponder, NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView,
     NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -430,6 +430,7 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
                         sf.setStringValue(&empty);
                     }
                 }
+                CATransaction::flush();
             }
         }
         Effect::Render => {
@@ -445,13 +446,18 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
     }
 }
 
+fn open_application_async(ws: &NSWorkspace, path: &std::path::Path) {
+    let path_str = NSString::from_str(&path.to_string_lossy());
+    let url = NSURL::fileURLWithPath(&path_str);
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    ws.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+}
+
 fn launch_app_direct(app: &AppEntry) {
     let ws = NSWorkspace::sharedWorkspace();
     match &app.target {
         LaunchTarget::AppBundle(path) => {
-            let path_str = NSString::from_str(&path.to_string_lossy());
-            let url = NSURL::fileURLWithPath(&path_str);
-            let _ = ws.openURL(&url);
+            open_application_async(&ws, path);
         }
         LaunchTarget::RexWindow {
             session_id,
@@ -459,28 +465,24 @@ fn launch_app_direct(app: &AppEntry) {
             block_id,
             app_path,
         } => {
-            let path_str = NSString::from_str(&app_path.to_string_lossy());
-            let url = NSURL::fileURLWithPath(&path_str);
-            let _ = ws.openURL(&url);
-            if let Some(rex_bin) = rex::find_rex_binary() {
-                let sid = session_id.clone();
-                let wid = window_id.clone();
-                let bid = block_id.clone();
-                std::thread::spawn(move || {
+            open_application_async(&ws, app_path);
+            let sid = session_id.clone();
+            let wid = window_id.clone();
+            let bid = block_id.clone();
+            std::thread::spawn(move || {
+                if let Some(rex_bin) = rex::find_rex_binary() {
                     rex::focus_rex_window(&rex_bin, &sid, &wid, bid.as_deref());
-                });
-            }
+                }
+            });
         }
         LaunchTarget::RexRun { command, app_path } => {
-            let path_str = NSString::from_str(&app_path.to_string_lossy());
-            let url = NSURL::fileURLWithPath(&path_str);
-            let _ = ws.openURL(&url);
-            if let Some(rex_bin) = rex::find_rex_binary() {
-                let cmd = command.clone();
-                std::thread::spawn(move || {
+            open_application_async(&ws, app_path);
+            let cmd = command.clone();
+            std::thread::spawn(move || {
+                if let Some(rex_bin) = rex::find_rex_binary() {
                     rex::open_pane_and_run(&rex_bin, &cmd);
-                });
-            }
+                }
+            });
         }
     }
 }
