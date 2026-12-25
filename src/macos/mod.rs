@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
@@ -665,12 +665,48 @@ fn execute_effect(mtm: MainThreadMarker, effect: Effect) {
         }
         Effect::SavePriorities(priorities) => {
             if let Some(path) = default_priority_path() {
-                std::thread::spawn(move || {
-                    let _ = save_priorities(&path, &priorities);
-                });
+                enqueue_priority_save(path, priorities);
             }
         }
     }
+}
+
+/// Single-thread latest-wins coalescing saver for user priorities.
+///
+/// Prevents rapid `Cmd+Up`/`Cmd+Down` bursts from spawning unbounded OS threads
+/// or racing out of order on disk.
+fn enqueue_priority_save(path: PathBuf, priorities: HashMap<String, i32>) {
+    static SAVER: OnceLock<Arc<(Mutex<Option<(PathBuf, HashMap<String, i32>)>>, Condvar)>> =
+        OnceLock::new();
+
+    let slot = SAVER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(None::<(PathBuf, HashMap<String, i32>)>),
+            Condvar::new(),
+        ));
+        let worker = Arc::clone(&pair);
+        std::thread::spawn(move || {
+            let (lock, cv) = &*worker;
+            loop {
+                let pending = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.take()
+                };
+                if let Some((p, map)) = pending {
+                    let _ = save_priorities(&p, &map);
+                }
+            }
+        });
+        pair
+    });
+
+    let (lock, cv) = &**slot;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((path, priorities));
+    cv.notify_one();
 }
 
 fn open_application_async(ws: &NSWorkspace, path: &std::path::Path) {
@@ -1169,17 +1205,26 @@ fn spawn_rex_watcher() {
         return;
     };
     let rex_app = rex::find_rex_app();
+    let trigger = Arc::new(rex::CoalescingTrigger::new());
 
+    // Worker thread: owns all `fetch_rex_tabs()` subprocess calls, coalescing bursts
+    // via a 1-bit dirty mailbox and enforcing a minimum cooldown between refreshes.
+    let worker_bin = rex_bin.clone();
+    let worker_trigger = Arc::clone(&trigger);
     std::thread::spawn(move || {
+        const SETTLE_WINDOW: Duration = Duration::from_millis(150);
+        const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
         let mut last_sig: Vec<(String, String, String)> = Vec::new();
         let mut last_refresh = Instant::now() - Duration::from_secs(10);
 
-        let mut publish_if_changed = |force: bool| {
-            if !force && last_refresh.elapsed() < Duration::from_millis(80) {
-                return;
+        let mut publish_if_changed = || {
+            let since_last = last_refresh.elapsed();
+            if since_last < MIN_REFRESH_INTERVAL {
+                std::thread::sleep(MIN_REFRESH_INTERVAL - since_last);
             }
             last_refresh = Instant::now();
-            let tabs = rex::fetch_rex_tabs(&rex_bin, &rex_app);
+            let tabs = rex::fetch_rex_tabs(&worker_bin, &rex_app);
             let sig: Vec<(String, String, String)> = tabs
                 .iter()
                 .map(|t| (t.id.clone(), t.name.clone(), t.subtitle.clone()))
@@ -1195,14 +1240,21 @@ fn spawn_rex_watcher() {
             }
         };
 
-        loop {
-            publish_if_changed(true);
-            rex::stream_rex_events(&rex_bin, || {
-                publish_if_changed(false);
-            });
-            // If Rex server isn't running or restarted, back off cleanly before reconnecting.
-            std::thread::sleep(Duration::from_secs(5));
+        publish_if_changed();
+        while worker_trigger.wait_dirty() {
+            worker_trigger.settle_and_clear(SETTLE_WINDOW);
+            publish_if_changed();
         }
+    });
+
+    // Reader thread: drains `rex events --json` continuously without ever running I/O
+    // or subprocesses, so the OS pipe can never back up.
+    std::thread::spawn(move || loop {
+        rex::stream_rex_events(&rex_bin, &trigger);
+        // If Rex server isn't running or restarted, back off cleanly before reconnecting
+        // and trigger one reconciliation refresh on reconnect.
+        std::thread::sleep(Duration::from_secs(5));
+        trigger.mark_dirty();
     });
 }
 

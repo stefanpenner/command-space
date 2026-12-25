@@ -1,6 +1,8 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use crate::core::{AppEntry, LaunchTarget};
 
@@ -367,43 +369,171 @@ fn find_macos_client_session_id(rex_bin: &Path) -> Option<String> {
     parse_macos_client_session_id_json(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Runs `rex events --all --json` and invokes `on_change` whenever Rex sessions
-/// or windows change. Returns when the event stream disconnects.
-pub fn stream_rex_events<F>(rex_bin: &Path, mut on_change: F)
-where
-    F: FnMut(),
-{
-    let Ok(mut child) = Command::new(rex_bin)
-        .args(["--autostart=false", "events", "--all", "--json"])
+/// RAII guard that guarantees a spawned child process is killed and reaped on drop.
+struct ManagedChild(Child);
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One-bit coalescing mailbox that decouples a fast event reader from a slower worker.
+///
+/// The reader only flips `dirty = true` and notifies the condvar (O(1) time and memory,
+/// never blocking on I/O), so the child process's stdout pipe can never fill up.
+pub struct CoalescingTrigger {
+    state: Mutex<TriggerState>,
+    cv: Condvar,
+}
+
+struct TriggerState {
+    dirty: bool,
+    closed: bool,
+}
+
+impl Default for CoalescingTrigger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoalescingTrigger {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(TriggerState {
+                dirty: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Marks work pending without blocking. Multiple calls before the worker wakes
+    /// coalesce into a single wakeup.
+    pub fn mark_dirty(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.dirty {
+            guard.dirty = true;
+            self.cv.notify_one();
+        }
+    }
+
+    /// Signals the worker to exit after draining any pending work.
+    pub fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    /// Blocks until marked dirty or closed. Returns `true` if dirty work is ready,
+    /// or `false` if closed with no remaining work.
+    pub fn wait_dirty(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.dirty && !guard.closed {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if guard.dirty {
+            guard.dirty = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sleeps for `settle` to coalesce bursts, then clears any dirty marks accumulated
+    /// during the settle window so the upcoming refresh captures them all at once.
+    pub fn settle_and_clear(&self, settle: Duration) {
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = false;
+    }
+}
+
+/// Typed representation of a Rex event line from `rex events --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RexEvent {
+    /// Top-level server event (e.g. `session_created`, `session_destroyed`).
+    Server(String),
+    /// Session-scoped event wrapped in `{"type":"session_event","payload":{"event":{"type":...}}}`.
+    Session { inner_type: String },
+}
+
+impl RexEvent {
+    /// Fail-closed allowlist of Rex events that can change session, window, or pane tabs.
+    ///
+    /// Client connection churn (`client_connected`, `client_disconnected`, `client_joined`,
+    /// `client_left`, `session_attached`), block output (`block_event`), and unknown events
+    /// are explicitly excluded so our own `rex ls` / `rex window ls` queries can never
+    /// feed back into another refresh.
+    pub fn requires_tab_refresh(&self) -> bool {
+        match self {
+            RexEvent::Server(kind) => matches!(
+                kind.as_str(),
+                "session_created"
+                    | "session_destroyed"
+                    | "session_moved"
+                    | "session_label_changed"
+            ),
+            RexEvent::Session { inner_type } => matches!(
+                inner_type.as_str(),
+                "session_label_changed"
+                    | "window_created"
+                    | "window_closed"
+                    | "window_changed"
+                    | "window_label_changed"
+                    | "block_created"
+                    | "block_closed"
+                    | "block_label_changed"
+            ),
+        }
+    }
+}
+
+/// Parses a single JSON line from `rex events --json` into a typed `RexEvent`.
+pub fn parse_rex_event(line: &str) -> Option<RexEvent> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let top_type = extract_string_field(trimmed, "type")?;
+    if top_type == "session_event" {
+        let payload = find_named_object(trimmed, "payload")?;
+        let event = find_named_object(payload, "event")?;
+        let inner_type = extract_string_field(event, "type")?;
+        Some(RexEvent::Session { inner_type })
+    } else {
+        Some(RexEvent::Server(top_type))
+    }
+}
+
+/// Runs `rex events --json` (session scope, without `--all`) and marks `trigger` dirty
+/// whenever a structural session/window/block event arrives.
+///
+/// Never runs blocking work on the reader thread so the OS pipe stays drained at all times.
+/// Returns when the event stream disconnects; the child process is killed and reaped on drop.
+pub fn stream_rex_events(rex_bin: &Path, trigger: &CoalescingTrigger) {
+    let Ok(child) = Command::new(rex_bin)
+        .args(["--autostart=false", "events", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
         return;
     };
+    let mut managed = ManagedChild(child);
 
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = managed.0.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            if is_structural_rex_event(&line) {
-                on_change();
+            if parse_rex_event(&line).is_some_and(|ev| ev.requires_tab_refresh()) {
+                trigger.mark_dirty();
             }
         }
     }
-    let _ = child.wait();
-}
-
-fn is_structural_rex_event(line: &str) -> bool {
-    line.contains("window_")
-        || line.contains("session_")
-        || line.contains("block_")
-        || line.contains("\"window\"")
-        || line.contains("\"session\"")
-        || line.contains("\"block\"")
-        || line.contains("renamed")
-        || line.contains("created")
-        || line.contains("closed")
-        || line.contains("removed")
 }
 
 // ---------------------------------------------------------------------------
@@ -516,23 +646,64 @@ fn parse_active_window_and_block_json(json: &str) -> Option<(String, String)> {
     fallback
 }
 
+/// Finds the byte offset of the value for a top-level field `"key": <value>`
+/// inside a JSON object `{ ... }`, ignoring keys nested inside child objects,
+/// arrays, or string values.
+fn find_top_level_field_value(obj: &str, key: &str) -> Option<usize> {
+    let bytes = obj.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (s, next_i) = parse_json_string(obj, i)?;
+                i = next_i;
+                if depth == 1 && s == key {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extracts a top-level object field `"key": { ... }` from a JSON object `{ ... }`.
 fn find_named_object<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let idx = s.find(&needle)?;
-    let rest = &s[idx + needle.len()..];
-    let brace_rel = rest.find('{')?;
-    let start = idx + needle.len() + brace_rel;
+    let start = find_top_level_field_value(s, key)?;
+    if s.as_bytes().get(start) != Some(&b'{') {
+        return None;
+    }
     let end = find_matching_delim(s, start, b'{', b'}')?;
     Some(&s[start..=end])
 }
 
-/// Finds the slice `[ ... ]` belonging to `"<key>": [ ... ]` at the outer level.
+/// Extracts the body slice of a top-level array field `"key": [ ... ]` from a JSON object `{ ... }`.
 fn find_named_array<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let idx = s.find(&needle)?;
-    let rest = &s[idx + needle.len()..];
-    let bracket_rel = rest.find('[')?;
-    let start = idx + needle.len() + bracket_rel;
+    let start = find_top_level_field_value(s, key)?;
+    if s.as_bytes().get(start) != Some(&b'[') {
+        return None;
+    }
     let end = find_matching_delim(s, start, b'[', b']')?;
     Some(&s[start + 1..end])
 }
@@ -580,44 +751,12 @@ fn iter_top_level_objects(arr_body: &str) -> Vec<&str> {
 /// Extracts a top-level string field `"key": "value"` from a JSON object `{ ... }`,
 /// ignoring fields nested inside child arrays or objects (such as `layers` / `blocks`).
 fn extract_string_field(obj: &str, key: &str) -> Option<String> {
-    let bytes = obj.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b'"' => {
-                let (s, next_i) = parse_json_string(obj, i)?;
-                i = next_i;
-                if depth == 1 && s == key {
-                    // Skip whitespace and colon
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        if i < bytes.len() && bytes[i] == b'"' {
-                            let (val, _) = parse_json_string(obj, i)?;
-                            return Some(val);
-                        }
-                    }
-                }
-            }
-            _ => i += 1,
-        }
+    let start = find_top_level_field_value(obj, key)?;
+    if obj.as_bytes().get(start) != Some(&b'"') {
+        return None;
     }
-    None
+    let (val, _) = parse_json_string(obj, start)?;
+    Some(val)
 }
 
 fn find_matching_delim(s: &str, start: usize, open: u8, close: u8) -> Option<usize> {
@@ -772,6 +911,126 @@ mod tests {
         assert_eq!(
             parse_active_window_and_block_json(win_json),
             Some(("window:222".to_string(), "block:bbb".to_string()))
+        );
+    }
+
+    #[test]
+    fn client_churn_and_block_events_never_trigger_tab_refresh() {
+        let non_structural = [
+            // Exact real Rex lines that caused the self-feeding event storm
+            r#"{"type":"session_event","payload":{"session_id":"session:01a26301","event":{"type":"client_connected","payload":{"client_id":"client:1","principal":{"pid":85337}}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:01a26301","event":{"type":"client_disconnected","payload":{"client_id":"client:1","principal":{"pid":85337}}}}}"#,
+            r#"{"type":"client_joined","payload":{"client":{"client_id":"client:2","info":{"kind":"cli","name":"rex"}}}}"#,
+            r#"{"type":"client_left","payload":{"client_id":"client:2"}}"#,
+            r#"{"type":"client_changed","payload":{"client_id":"client:2"}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"session_attached","payload":{}}}}"#,
+            r#"{"type":"tailscale_status_changed","payload":{"state":"running"}}"#,
+            // Adversarial payload injection: structural event names inside string values
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_event","payload":{"text":"window_created session_created block_closed renamed removed"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"window_event","payload":{"note":"window_label_changed"}}}}"#,
+            r#"{"type":"unknown_future_event","payload":{"session_id":"session:1"}}"#,
+            "not json at all window_created session_created",
+            "",
+        ];
+
+        for line in non_structural {
+            let triggers = parse_rex_event(line).is_some_and(|ev| ev.requires_tab_refresh());
+            assert!(
+                !triggers,
+                "non-structural event must not trigger refresh: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_session_window_and_block_events_trigger_tab_refresh() {
+        let structural = [
+            r#"{"type":"session_created","payload":{"session_id":"session:1"}}"#,
+            r#"{"type":"session_destroyed","payload":{"session_id":"session:1"}}"#,
+            r#"{"type":"session_moved","payload":{"session_id":"session:1"}}"#,
+            r#"{"type":"session_label_changed","payload":{"session_id":"session:1","label":"work"}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"session_label_changed","payload":{"label":"work"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"window_created","payload":{"window_id":"window:1"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"window_closed","payload":{"window_id":"window:1"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"window_changed","payload":{"window_id":"window:1"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"window_label_changed","payload":{"window_id":"window:1","label":"API"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_created","payload":{"block_id":"block:1"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_closed","payload":{"block_id":"block:1"}}}}"#,
+            r#"{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_label_changed","payload":{"block_id":"block:1","label":"agy"}}}}"#,
+        ];
+
+        for line in structural {
+            let triggers = parse_rex_event(line).is_some_and(|ev| ev.requires_tab_refresh());
+            assert!(
+                triggers,
+                "structural event must trigger refresh: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_field_scanner_ignores_keys_inside_string_values() {
+        let line = r#"{"note":"payload","type":"session_event","payload":{"comment":"event","event":{"type":"window_created"}}}"#;
+        assert_eq!(
+            parse_rex_event(line),
+            Some(RexEvent::Session {
+                inner_type: "window_created".to_string()
+            })
+        );
+
+        let windows_json = r#"{
+          "note": "windows: [{\"window_id\":\"fake\"}]",
+          "windows": [
+            {
+              "window_id": "window:real",
+              "label": "layers [blocks]",
+              "layers": [
+                { "blocks": [ { "block_id": "block:real", "label": "agy" } ] }
+              ]
+            }
+          ]
+        }"#;
+        let windows = parse_windows_json(windows_json);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id, "window:real");
+        assert_eq!(windows[0].blocks.len(), 1);
+        assert_eq!(windows[0].blocks[0].block_id, "block:real");
+    }
+
+    #[test]
+    fn coalescing_trigger_collapses_event_burst_without_blocking_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let trigger = Arc::new(CoalescingTrigger::new());
+        let refreshes = Arc::new(AtomicUsize::new(0));
+
+        let wt = Arc::clone(&trigger);
+        let wr = Arc::clone(&refreshes);
+        let worker = std::thread::spawn(move || {
+            while wt.wait_dirty() {
+                wt.settle_and_clear(Duration::from_millis(25));
+                wr.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            trigger.mark_dirty();
+        }
+        let mark_elapsed = start.elapsed();
+        trigger.close();
+        worker.join().expect("worker thread panicked");
+
+        let count = refreshes.load(Ordering::SeqCst);
+        assert!(
+            mark_elapsed < Duration::from_millis(50),
+            "reader mark_dirty must stay non-blocking, took {mark_elapsed:?}"
+        );
+        assert!(
+            (1..=2).contains(&count),
+            "2000 burst events must coalesce to 1-2 refreshes, got {count}"
         );
     }
 

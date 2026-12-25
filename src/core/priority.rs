@@ -53,10 +53,7 @@ pub fn save_priorities(path: &Path, priorities: &HashMap<String, i32>) -> std::i
         out.push('\n');
     }
 
-    let tmp_path = path.with_extension("tsv.tmp");
-    fs::write(&tmp_path, out)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    crate::core::atomic_fs::atomic_write_string(path, &out)
 }
 
 #[cfg(test)]

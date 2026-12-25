@@ -1,3 +1,4 @@
+pub mod atomic_fs;
 pub mod frecency;
 pub mod matcher;
 pub mod priority;

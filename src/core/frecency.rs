@@ -50,8 +50,5 @@ pub fn save_frecency(path: &Path, frecency: &HashMap<String, u32>) -> std::io::R
         }
     }
 
-    let tmp_path = path.with_extension("tsv.tmp");
-    fs::write(&tmp_path, out)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    crate::core::atomic_fs::atomic_write_string(path, &out)
 }

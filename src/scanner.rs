@@ -71,10 +71,7 @@ pub fn save_catalog_cache(path: &Path, apps: &[AppEntry]) -> std::io::Result<()>
         out.push_str(&app.subtitle);
         out.push('\n');
     }
-    let tmp = path.with_extension("tsv.tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::core::atomic_fs::atomic_write_string(path, &out)
 }
 
 /// Directories scanned for `.app` bundles on macOS.
