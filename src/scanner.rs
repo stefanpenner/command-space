@@ -1,9 +1,187 @@
 use std::collections::HashSet;
+use std::ffi::{c_void, CString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::AppEntry;
+
+const O_EVTONLY: i32 = 0x0000_8000;
+const O_CLOEXEC: i32 = 0x0100_0000;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const EVFILT_VNODE: i16 = -4;
+const EV_ADD: u16 = 0x0001;
+const EV_ENABLE: u16 = 0x0004;
+const EV_CLEAR: u16 = 0x0020;
+const NOTE_DELETE: u32 = 0x0000_0001;
+const NOTE_WRITE: u32 = 0x0000_0002;
+const NOTE_EXTEND: u32 = 0x0000_0004;
+const NOTE_RENAME: u32 = 0x0000_0020;
+const EINTR: i32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Kevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut c_void,
+}
+
+impl Default for Kevent {
+    fn default() -> Self {
+        Self {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: isize,
+    tv_nsec: isize,
+}
+
+unsafe extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(
+        kq: i32,
+        changelist: *const Kevent,
+        nchanges: i32,
+        eventlist: *mut Kevent,
+        nevents: i32,
+        timeout: *const Timespec,
+    ) -> i32;
+    fn open(path: *const i8, oflag: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+/// Outcome of waiting on a [`DirWatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEvent {
+    Changed,
+    Timeout,
+    Error,
+}
+
+/// RAII macOS `kqueue` (`EVFILT_VNODE`) watcher over a set of directories.
+///
+/// All directory descriptors and the kqueue descriptor are opened with `CLOEXEC`
+/// and closed unconditionally in `Drop`.
+pub struct DirWatcher {
+    kq: i32,
+    dir_fds: Vec<i32>,
+}
+
+impl DirWatcher {
+    pub fn new(dirs: &[PathBuf]) -> std::io::Result<Self> {
+        let kq = unsafe { kqueue() };
+        if kq < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = fcntl(kq, F_SETFD, FD_CLOEXEC);
+        }
+
+        let mut dir_fds = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let fd = unsafe { open(c_path.as_ptr(), O_EVTONLY | O_CLOEXEC) };
+            if fd < 0 {
+                continue;
+            }
+            let change = Kevent {
+                ident: fd as usize,
+                filter: EVFILT_VNODE,
+                flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+                fflags: NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_RENAME,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let rc = unsafe {
+                kevent(
+                    kq,
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                unsafe {
+                    let _ = close(fd);
+                }
+            } else {
+                dir_fds.push(fd);
+            }
+        }
+
+        Ok(Self { kq, dir_fds })
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.dir_fds.len()
+    }
+
+    /// Blocks until any watched directory changes or `timeout` expires.
+    pub fn wait(&self, timeout: Option<Duration>) -> WatchEvent {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut event = Kevent::default();
+
+        loop {
+            let ts = deadline.map(|dl| {
+                let rem = dl.saturating_duration_since(Instant::now());
+                Timespec {
+                    tv_sec: rem.as_secs() as isize,
+                    tv_nsec: rem.subsec_nanos() as isize,
+                }
+            });
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const Timespec);
+
+            let n = unsafe { kevent(self.kq, std::ptr::null(), 0, &mut event, 1, ts_ptr) };
+            if n > 0 {
+                return WatchEvent::Changed;
+            }
+            if n == 0 {
+                return WatchEvent::Timeout;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return WatchEvent::Error;
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        for &fd in &self.dir_fds {
+            unsafe {
+                let _ = close(fd);
+            }
+        }
+        if self.kq >= 0 {
+            unsafe {
+                let _ = close(self.kq);
+            }
+        }
+    }
+}
 
 /// Returns `~/Library/Application Support/command-space/catalog.tsv`.
 pub fn default_catalog_cache_path() -> Option<PathBuf> {
@@ -264,5 +442,57 @@ mod tests {
             apps.len(),
             per_query_us
         );
+    }
+
+    #[test]
+    fn dir_watcher_wakes_promptly_on_file_creation_and_times_out_when_idle() {
+        let unique = format!(
+            "command-space-watch-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let watcher = DirWatcher::new(std::slice::from_ref(&tmp_dir)).expect("create DirWatcher");
+        assert_eq!(watcher.watched_count(), 1);
+
+        // Idle timeout should sleep cleanly and return Timeout.
+        let t_idle = Instant::now();
+        let idle_ev = watcher.wait(Some(Duration::from_millis(60)));
+        let idle_elapsed = t_idle.elapsed();
+        assert_eq!(idle_ev, WatchEvent::Timeout);
+        assert!(
+            idle_elapsed >= Duration::from_millis(40),
+            "idle wait returned too early: {idle_elapsed:?}"
+        );
+
+        // File creation should wake kqueue in < 100ms.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_for_writer = tmp_dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let created_at = Instant::now();
+            fs::write(dir_for_writer.join("TestApp.app"), b"").expect("create file");
+            let _ = tx.send(created_at);
+        });
+
+        let ev = watcher.wait(Some(Duration::from_secs(2)));
+        let woke_at = Instant::now();
+        let created_at = rx.recv().expect("writer timestamp");
+        writer.join().expect("writer thread");
+
+        assert_eq!(ev, WatchEvent::Changed);
+        let latency = woke_at.saturating_duration_since(created_at);
+        assert!(
+            latency < Duration::from_millis(100),
+            "DirWatcher wake latency exceeded 100ms: {latency:?}"
+        );
+
+        drop(watcher);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

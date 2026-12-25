@@ -1,10 +1,107 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::core::{AppEntry, LaunchTarget};
+
+const SIGTERM: i32 = 15;
+const HEALTHY_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
+
+static ACTIVE_REX_STREAM_PID: AtomicI32 = AtomicI32::new(0);
+static REX_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Returns `true` after [`shutdown_rex_stream`] has been called.
+pub fn is_shutdown_requested() -> bool {
+    REX_SHUTDOWN.load(Ordering::Acquire)
+}
+
+/// Stops the Rex event watcher from respawning and sends `SIGTERM` to any active
+/// `rex events` child process so it is never orphaned on app exit.
+pub fn shutdown_rex_stream() {
+    REX_SHUTDOWN.store(true, Ordering::Release);
+    let pid = ACTIVE_REX_STREAM_PID.swap(0, Ordering::AcqRel);
+    if pid > 0 {
+        unsafe {
+            let _ = kill(pid, SIGTERM);
+        }
+    }
+}
+
+/// Outcome of a single [`stream_rex_events`] connection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamExit {
+    /// Connected cleanly (received at least one valid event or stayed open >= 2s) before disconnecting.
+    DisconnectedAfterEvents,
+    /// Failed to spawn or disconnected quickly without receiving a valid event.
+    FailedToConnect,
+    /// Terminated because [`shutdown_rex_stream`] was requested.
+    Shutdown,
+}
+
+/// Action to take after a `rex events` stream exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffDecision {
+    pub delay: Duration,
+    pub mark_dirty: bool,
+}
+
+/// Exponential backoff state machine (`5s -> 10s -> 20s -> 40s -> 60s` cap) for
+/// reconnecting to `rex events`, resetting to `5s` after any healthy session.
+#[derive(Debug, Clone)]
+pub struct RexBackoff {
+    consecutive_failures: u32,
+    stale_tabs_cleared: bool,
+}
+
+impl Default for RexBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RexBackoff {
+    const INITIAL_DELAY_SECS: u64 = 5;
+    const MAX_DELAY_SECS: u64 = 60;
+
+    pub fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            stale_tabs_cleared: false,
+        }
+    }
+
+    pub fn on_exit(&mut self, exit: StreamExit) -> Option<BackoffDecision> {
+        match exit {
+            StreamExit::Shutdown => None,
+            StreamExit::DisconnectedAfterEvents => {
+                self.consecutive_failures = 0;
+                self.stale_tabs_cleared = true;
+                Some(BackoffDecision {
+                    delay: Duration::from_secs(Self::INITIAL_DELAY_SECS),
+                    mark_dirty: true,
+                })
+            }
+            StreamExit::FailedToConnect => {
+                let shift = self.consecutive_failures.min(4);
+                let secs = (Self::INITIAL_DELAY_SECS << shift).min(Self::MAX_DELAY_SECS);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let mark_dirty = !self.stale_tabs_cleared;
+                self.stale_tabs_cleared = true;
+                Some(BackoffDecision {
+                    delay: Duration::from_secs(secs),
+                    mark_dirty,
+                })
+            }
+        }
+    }
+}
 
 /// Locates the `rex` CLI binary even under minimal `launchd` PATH environments.
 pub fn find_rex_binary() -> Option<PathBuf> {
@@ -83,6 +180,7 @@ fn is_generic_shell_label(label: &str) -> bool {
 pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
     let Ok(out) = Command::new(rex_bin)
         .args(["--autostart=false", "--timeout", "2s", "ls", "--json"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
     else {
@@ -107,6 +205,7 @@ pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
                 &sess.session_id,
                 "--json",
             ])
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
         else {
@@ -173,6 +272,7 @@ pub fn fetch_rex_tabs(rex_bin: &Path, rex_app: &Path) -> Vec<AppEntry> {
 fn find_macos_client_id(rex_bin: &Path) -> Option<String> {
     let out = Command::new(rex_bin)
         .args(["--autostart=false", "--timeout", "2s", "client", "ls", "--json"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -205,6 +305,7 @@ pub fn focus_rex_window(
                 &format!("session_id={session_id}"),
                 &format!("window_id={window_id}"),
             ])
+            .stdin(Stdio::null())
             .output();
         if let Ok(o) = out {
             if !o.status.success() {
@@ -228,6 +329,7 @@ pub fn focus_rex_window(
             "-s",
             session_id,
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -246,6 +348,7 @@ pub fn focus_rex_window(
                 "-w",
                 window_id,
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -279,7 +382,8 @@ pub fn open_pane_and_run(rex_bin: &Path, command: &str) {
             &shell,
             "-lic",
             command,
-        ]);
+        ])
+        .stdin(Stdio::null());
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 return;
@@ -307,6 +411,7 @@ pub fn open_pane_and_run(rex_bin: &Path, command: &str) {
             "-lic",
             command,
         ])
+        .stdin(Stdio::null())
         .output();
     if let Ok(o) = out {
         if !o.status.success() {
@@ -323,6 +428,7 @@ fn find_active_session_and_block(rex_bin: &Path) -> Option<(String, String, Stri
     let session_id = find_macos_client_session_id(rex_bin).or_else(|| {
         let out = Command::new(rex_bin)
             .args(["--autostart=false", "--timeout", "2s", "ls", "--json"])
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()?;
@@ -346,6 +452,7 @@ fn find_active_session_and_block(rex_bin: &Path) -> Option<(String, String, Stri
             &session_id,
             "--json",
         ])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -360,6 +467,7 @@ fn find_active_session_and_block(rex_bin: &Path) -> Option<(String, String, Stri
 fn find_macos_client_session_id(rex_bin: &Path) -> Option<String> {
     let out = Command::new(rex_bin)
         .args(["--autostart=false", "--timeout", "2s", "client", "ls", "--json"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -369,13 +477,47 @@ fn find_macos_client_session_id(rex_bin: &Path) -> Option<String> {
     parse_macos_client_session_id_json(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// RAII guard that guarantees a spawned child process is killed and reaped on drop.
-struct ManagedChild(Child);
+/// RAII guard that tracks the active child PID for [`shutdown_rex_stream`] and
+/// guarantees the spawned child process is killed and reaped on drop.
+struct ManagedChild {
+    child: Child,
+    tracked_pid: i32,
+}
+
+impl ManagedChild {
+    fn new(child: Child) -> Self {
+        let pid = i32::try_from(child.id()).unwrap_or(0);
+        if pid > 0 {
+            ACTIVE_REX_STREAM_PID.store(pid, Ordering::Release);
+            if REX_SHUTDOWN.load(Ordering::Acquire)
+                && ACTIVE_REX_STREAM_PID
+                    .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                unsafe {
+                    let _ = kill(pid, SIGTERM);
+                }
+            }
+        }
+        Self {
+            child,
+            tracked_pid: pid,
+        }
+    }
+}
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.tracked_pid > 0 {
+            let _ = ACTIVE_REX_STREAM_PID.compare_exchange(
+                self.tracked_pid,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -514,25 +656,55 @@ pub fn parse_rex_event(line: &str) -> Option<RexEvent> {
 /// whenever a structural session/window/block event arrives.
 ///
 /// Never runs blocking work on the reader thread so the OS pipe stays drained at all times.
-/// Returns when the event stream disconnects; the child process is killed and reaped on drop.
-pub fn stream_rex_events(rex_bin: &Path, trigger: &CoalescingTrigger) {
-    let Ok(child) = Command::new(rex_bin)
-        .args(["--autostart=false", "events", "--json"])
+/// Returns a [`StreamExit`] classification when the event stream disconnects; the child
+/// process is killed and reaped on drop.
+pub fn stream_rex_events(rex_bin: &Path, trigger: &CoalescingTrigger) -> StreamExit {
+    let mut cmd = Command::new(rex_bin);
+    cmd.args(["--autostart=false", "events", "--json"]);
+    stream_events_from_command(cmd, trigger)
+}
+
+fn stream_events_from_command(mut cmd: Command, trigger: &CoalescingTrigger) -> StreamExit {
+    if is_shutdown_requested() {
+        return StreamExit::Shutdown;
+    }
+
+    let started = Instant::now();
+    let Ok(child) = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return;
+        return if is_shutdown_requested() {
+            StreamExit::Shutdown
+        } else {
+            StreamExit::FailedToConnect
+        };
     };
-    let mut managed = ManagedChild(child);
+    let mut managed = ManagedChild::new(child);
+    let mut saw_valid_event = false;
 
-    if let Some(stdout) = managed.0.stdout.take() {
+    if let Some(stdout) = managed.child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            if parse_rex_event(&line).is_some_and(|ev| ev.requires_tab_refresh()) {
-                trigger.mark_dirty();
+            if let Some(ev) = parse_rex_event(&line) {
+                saw_valid_event = true;
+                if ev.requires_tab_refresh() {
+                    trigger.mark_dirty();
+                }
             }
         }
+    }
+
+    drop(managed);
+
+    if is_shutdown_requested() {
+        StreamExit::Shutdown
+    } else if saw_valid_event || started.elapsed() >= HEALTHY_SESSION_THRESHOLD {
+        StreamExit::DisconnectedAfterEvents
+    } else {
+        StreamExit::FailedToConnect
     }
 }
 
@@ -646,9 +818,31 @@ fn parse_active_window_and_block_json(json: &str) -> Option<(String, String)> {
     fallback
 }
 
+/// Skips over a JSON string starting at `start_quote` without heap allocation,
+/// returning the byte index immediately after the closing `"`.
+fn skip_json_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                i += 2;
+                if i > bytes.len() {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Finds the byte offset of the value for a top-level field `"key": <value>`
 /// inside a JSON object `{ ... }`, ignoring keys nested inside child objects,
-/// arrays, or string values.
+/// arrays, or string values without allocating for nested strings.
 fn find_top_level_field_value(obj: &str, key: &str) -> Option<usize> {
     let bytes = obj.as_bytes();
     let mut i = 0;
@@ -665,22 +859,33 @@ fn find_top_level_field_value(obj: &str, key: &str) -> Option<usize> {
                 i += 1;
             }
             b'"' => {
-                let (s, next_i) = parse_json_string(obj, i)?;
-                i = next_i;
-                if depth == 1 && s == key {
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
+                let next_i = skip_json_string(bytes, i)?;
+                if depth != 1 {
+                    i = next_i;
+                    continue;
+                }
+                let mut colon_i = next_i;
+                while colon_i < bytes.len() && bytes[colon_i].is_ascii_whitespace() {
+                    colon_i += 1;
+                }
+                if colon_i < bytes.len() && bytes[colon_i] == b':' {
+                    let raw = &obj[i + 1..next_i - 1];
+                    let matched = if raw.as_bytes().contains(&b'\\') {
+                        parse_json_string(obj, i).is_some_and(|(s, _)| s == key)
+                    } else {
+                        raw == key
+                    };
+                    if matched {
+                        let mut val_i = colon_i + 1;
+                        while val_i < bytes.len() && bytes[val_i].is_ascii_whitespace() {
+                            val_i += 1;
                         }
-                        if i < bytes.len() {
-                            return Some(i);
+                        if val_i < bytes.len() {
+                            return Some(val_i);
                         }
                     }
                 }
+                i = next_i;
             }
             _ => i += 1,
         }
@@ -809,13 +1014,32 @@ fn parse_json_string(s: &str, start_quote: usize) -> Option<(String, usize)> {
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
                 b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' => {
                     let hex = s.get(i + 1..i + 5)?;
                     if let Ok(code) = u32::from_str_radix(hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(i + 5) == Some(&b'\\')
+                                && bytes.get(i + 6) == Some(&b'u')
+                                && let Some(low_hex) = s.get(i + 7..i + 11)
+                                && let Ok(low) = u32::from_str_radix(low_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&low)
+                            {
+                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                if let Some(ch) = char::from_u32(combined) {
+                                    out.push(ch);
+                                }
+                                i += 11;
+                                continue;
+                            }
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
                         }
                     }
@@ -1032,6 +1256,141 @@ mod tests {
             (1..=2).contains(&count),
             "2000 burst events must coalesce to 1-2 refreshes, got {count}"
         );
+    }
+
+    #[test]
+    fn rex_backoff_doubles_to_cap_and_resets_on_healthy_session() {
+        let mut backoff = RexBackoff::new();
+
+        // Repeated failures back off 5s -> 10s -> 20s -> 40s -> 60s -> 60s.
+        // Only the first disconnect marks dirty to clear any stale tabs.
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(5),
+                mark_dirty: true,
+            })
+        );
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(10),
+                mark_dirty: false,
+            })
+        );
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(20),
+                mark_dirty: false,
+            })
+        );
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(40),
+                mark_dirty: false,
+            })
+        );
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(60),
+                mark_dirty: false,
+            })
+        );
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(60),
+                mark_dirty: false,
+            })
+        );
+
+        // A healthy session resets the delay back to 5s and marks dirty to reconcile/clear.
+        assert_eq!(
+            backoff.on_exit(StreamExit::DisconnectedAfterEvents),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(5),
+                mark_dirty: true,
+            })
+        );
+        // Subsequent connect failure starts at 5s again without re-marking dirty.
+        assert_eq!(
+            backoff.on_exit(StreamExit::FailedToConnect),
+            Some(BackoffDecision {
+                delay: Duration::from_secs(5),
+                mark_dirty: false,
+            })
+        );
+        assert_eq!(backoff.on_exit(StreamExit::Shutdown), None);
+    }
+
+    #[test]
+    fn shutdown_rex_stream_terminates_active_child_within_200ms() {
+        struct ResetShutdown;
+        impl Drop for ResetShutdown {
+            fn drop(&mut self) {
+                REX_SHUTDOWN.store(false, Ordering::Release);
+            }
+        }
+        REX_SHUTDOWN.store(false, Ordering::Release);
+        let _reset = ResetShutdown;
+
+        let trigger = std::sync::Arc::new(CoalescingTrigger::new());
+        let wt = std::sync::Arc::clone(&trigger);
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("30");
+            stream_events_from_command(cmd, &wt)
+        });
+
+        // Wait for the child PID to be registered.
+        let wait_start = Instant::now();
+        let mut child_pid = 0;
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            child_pid = ACTIVE_REX_STREAM_PID.load(Ordering::Acquire);
+            if child_pid > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child_pid > 0, "expected active child PID to be registered");
+
+        let t0 = Instant::now();
+        shutdown_rex_stream();
+        let exit = handle.join().expect("stream thread panicked");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(exit, StreamExit::Shutdown);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "shutdown_rex_stream took too long to terminate child: {elapsed:?}"
+        );
+        assert_eq!(ACTIVE_REX_STREAM_PID.load(Ordering::Acquire), 0);
+        // Verify child process is no longer alive (kill(pid, 0) fails with ESRCH).
+        assert_ne!(unsafe { kill(child_pid, 0) }, 0);
+    }
+
+    #[test]
+    fn decodes_utf16_surrogate_pairs_and_skips_nested_strings() {
+        let json = r#"{"nested":{"deep":"\"escaped\" and \uD83D\uDE80","target":"wrong"},"arr":["one","two",{"target":"also wrong"}],"target":"\uD83D\uDE80 Build"}"#;
+        assert_eq!(
+            extract_string_field(json, "target").as_deref(),
+            Some("🚀 Build")
+        );
+
+        // Escaped key name at top level still matches.
+        let escaped_key_json = r#"{"\u006cabel":"\uD83D\uDE80 Deploy \u2713"}"#;
+        assert_eq!(
+            extract_string_field(escaped_key_json, "label").as_deref(),
+            Some("🚀 Deploy ✓")
+        );
+
+        // Lone surrogates degrade safely to replacement characters rather than dropping/panicking.
+        let lone_json = r#"{"a":"\uD83D lone","b":"\uDE80 lone"}"#;
+        assert_eq!(extract_string_field(lone_json, "a").as_deref(), Some("\u{FFFD} lone"));
+        assert_eq!(extract_string_field(lone_json, "b").as_deref(), Some("\u{FFFD} lone"));
     }
 
     #[test]

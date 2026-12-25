@@ -14,11 +14,11 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFloatingWindowLevel,
-    NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSPanel, NSResponder,
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSBackingStoreType, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSPanel, NSResponder,
     NSRunningApplication, NSScreen, NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
     NSWorkspace, NSWorkspaceOpenConfiguration,
@@ -42,7 +42,7 @@ use crate::macos::hotkey::{register_global_hotkey, HotkeyHandle, HotkeyPreset};
 use crate::rex;
 use crate::scanner::{
     default_app_dirs, default_catalog_cache_path, dir_fingerprint, load_catalog_cache,
-    save_catalog_cache, scan_applications,
+    save_catalog_cache, scan_applications, DirWatcher, WatchEvent,
 };
 
 const PANEL_WIDTH: f64 = 560.0;
@@ -367,6 +367,13 @@ define_class!(
     struct LauncherDelegate;
 
     unsafe impl NSObjectProtocol for LauncherDelegate {}
+
+    unsafe impl NSApplicationDelegate for LauncherDelegate {
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            rex::shutdown_rex_stream();
+        }
+    }
 
     unsafe impl NSWindowDelegate for LauncherDelegate {
         #[unsafe(method(windowDidResignKey:))]
@@ -1030,6 +1037,9 @@ impl Controller {
                     };
 
                     let label_key = (app.id.clone(), app.name.clone(), display_subtitle);
+                    if self.label_cache.len() >= 512 && !self.label_cache.contains_key(&label_key) {
+                        self.label_cache.clear();
+                    }
                     let (plain_title, sub_str) = self
                         .label_cache
                         .entry(label_key.clone())
@@ -1178,10 +1188,28 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
             }
         }
 
+        const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(300);
+        const COALESCE_DELAY: Duration = Duration::from_millis(250);
+
         let dirs = default_app_dirs();
         let mut last_fp = dir_fingerprint(&dirs);
+        let mut watcher = DirWatcher::new(&dirs).ok();
         loop {
-            std::thread::sleep(Duration::from_secs(5));
+            match watcher.as_ref() {
+                Some(w) => match w.wait(Some(FALLBACK_POLL_INTERVAL)) {
+                    WatchEvent::Changed => std::thread::sleep(COALESCE_DELAY),
+                    WatchEvent::Timeout => {}
+                    WatchEvent::Error => {
+                        watcher = None;
+                        std::thread::sleep(FALLBACK_POLL_INTERVAL);
+                    }
+                },
+                None => {
+                    std::thread::sleep(FALLBACK_POLL_INTERVAL);
+                    watcher = DirWatcher::new(&dirs).ok();
+                }
+            }
+
             let fp = dir_fingerprint(&dirs);
             if fp != last_fp {
                 last_fp = fp;
@@ -1195,6 +1223,8 @@ fn spawn_background_scanner(had_warm_cache: bool, initial_snapshot: Vec<AppEntry
                         dispatch_event(mtm, Event::ScanCompleted { ver, apps });
                     }
                 });
+                // Re-arm watcher so newly created/recreated directories are observed.
+                watcher = DirWatcher::new(&dirs).ok();
             }
         }
     });
@@ -1243,18 +1273,32 @@ fn spawn_rex_watcher() {
         publish_if_changed();
         while worker_trigger.wait_dirty() {
             worker_trigger.settle_and_clear(SETTLE_WINDOW);
+            if rex::is_shutdown_requested() {
+                break;
+            }
             publish_if_changed();
         }
     });
 
     // Reader thread: drains `rex events --json` continuously without ever running I/O
-    // or subprocesses, so the OS pipe can never back up.
-    std::thread::spawn(move || loop {
-        rex::stream_rex_events(&rex_bin, &trigger);
-        // If Rex server isn't running or restarted, back off cleanly before reconnecting
-        // and trigger one reconciliation refresh on reconnect.
-        std::thread::sleep(Duration::from_secs(5));
-        trigger.mark_dirty();
+    // or subprocesses, backing off exponentially when Rex server is stopped.
+    std::thread::spawn(move || {
+        let mut backoff = rex::RexBackoff::new();
+        loop {
+            let exit = rex::stream_rex_events(&rex_bin, &trigger);
+            let Some(decision) = backoff.on_exit(exit) else {
+                trigger.close();
+                break;
+            };
+            std::thread::sleep(decision.delay);
+            if rex::is_shutdown_requested() {
+                trigger.close();
+                break;
+            }
+            if decision.mark_dirty {
+                trigger.mark_dirty();
+            }
+        }
     });
 }
 
@@ -1506,6 +1550,7 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     let t_catalog = t0.elapsed();
 
     let controller = build_controller(mtm, machine, Some(hotkey), app_count);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller._delegate)));
     CONTROLLER.with(|cell| {
         *cell.borrow_mut() = Some(controller);
     });
