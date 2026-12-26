@@ -68,6 +68,8 @@ Remove with `./scripts/uninstall.sh`.
 
 ### Free up `Cmd+Space` from Spotlight
 
+On launch, if Spotlight still holds `Cmd+Space`, CommandSpace offers a one-click button to disable it (or open Keyboard Settings). To disable it manually:
+
 1. Open **System Settings → Keyboard → Keyboard Shortcuts → Spotlight**.
 2. Uncheck **Show Spotlight search**.
 

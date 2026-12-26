@@ -53,6 +53,7 @@ unsafe extern "C" {
         in_user_data: *mut c_void,
         out_ref: *mut EventHandlerRef,
     ) -> OSStatus;
+    fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> OSStatus;
     fn RegisterEventHotKey(
         in_hot_key_code: u32,
         in_hot_key_modifiers: u32,
@@ -61,6 +62,7 @@ unsafe extern "C" {
         in_options: OptionBits,
         out_ref: *mut EventHotKeyRef,
     ) -> OSStatus;
+    fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,14 +116,53 @@ unsafe extern "C" fn carbon_hotkey_handler(
     0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyError {
+    AlreadyClaimed(HotkeyPreset),
+    Other(String),
+}
+
+impl std::fmt::Display for HotkeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyClaimed(preset) => write!(
+                f,
+                "{} is already claimed by another app or macOS Spotlight.\n\
+                 Disable it in System Settings -> Keyboard -> Keyboard Shortcuts -> Spotlight,\n\
+                 or run with `--hotkey opt+space` / `--hotkey ctrl+space`.",
+                preset.label()
+            ),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 pub struct HotkeyHandle {
-    _handler: EventHandlerRef,
-    _hotkey: EventHotKeyRef,
+    handler: EventHandlerRef,
+    hotkey: EventHotKeyRef,
+}
+
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hotkey.is_null() {
+                UnregisterEventHotKey(self.hotkey);
+                self.hotkey = std::ptr::null_mut();
+            }
+            if !self.handler.is_null() {
+                RemoveEventHandler(self.handler);
+                self.handler = std::ptr::null_mut();
+            }
+        }
+    }
 }
 
 /// Registers a system-wide macOS hotkey via Carbon `RegisterEventHotKey`.
 /// Requires no Accessibility permissions.
-pub fn register_global_hotkey(preset: HotkeyPreset, callback: fn()) -> Result<HotkeyHandle, String> {
+pub fn register_global_hotkey(
+    preset: HotkeyPreset,
+    callback: fn(),
+) -> Result<HotkeyHandle, HotkeyError> {
     CALLBACK.store(callback as *mut c_void, Ordering::Release);
 
     let event_spec = EventTypeSpec {
@@ -143,7 +184,9 @@ pub fn register_global_hotkey(preset: HotkeyPreset, callback: fn()) -> Result<Ho
             &mut handler_ref,
         );
         if status != 0 {
-            return Err(format!("InstallEventHandler failed with OSStatus {status}"));
+            return Err(HotkeyError::Other(format!(
+                "InstallEventHandler failed with OSStatus {status}"
+            )));
         }
 
         let hotkey_id = EventHotKeyID {
@@ -151,8 +194,7 @@ pub fn register_global_hotkey(preset: HotkeyPreset, callback: fn()) -> Result<Ho
             id: 1,
         };
 
-        // Try exclusive first so we can warn clearly if Spotlight or another app holds it,
-        // then fall back to non-exclusive registration if needed.
+        // Try exclusive first so we can warn clearly if Spotlight or another app holds it.
         let status = RegisterEventHotKey(
             K_VK_SPACE,
             preset.carbon_modifiers(),
@@ -163,24 +205,21 @@ pub fn register_global_hotkey(preset: HotkeyPreset, callback: fn()) -> Result<Ho
         );
 
         if status == EVENT_HOT_KEY_EXISTS_ERR {
-            return Err(format!(
-                "{} is already claimed by another app or macOS Spotlight.\n\
-                 Disable it in System Settings -> Keyboard -> Keyboard Shortcuts -> Spotlight,\n\
-                 or run with `--hotkey opt+space` / `--hotkey ctrl+space`.",
-                preset.label()
-            ));
+            RemoveEventHandler(handler_ref);
+            return Err(HotkeyError::AlreadyClaimed(preset));
         }
 
         if status != 0 {
-            return Err(format!(
+            RemoveEventHandler(handler_ref);
+            return Err(HotkeyError::Other(format!(
                 "RegisterEventHotKey({}) failed with OSStatus {status}",
                 preset.label()
-            ));
+            )));
         }
     }
 
     Ok(HotkeyHandle {
-        _handler: handler_ref,
-        _hotkey: hotkey_ref,
+        handler: handler_ref,
+        hotkey: hotkey_ref,
     })
 }

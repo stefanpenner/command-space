@@ -1,5 +1,6 @@
 pub mod hotkey;
 pub mod sparkle;
+pub mod spotlight;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -13,7 +14,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSBackingStoreType, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent,
     NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSFocusRingType, NSFont,
@@ -38,7 +40,7 @@ use crate::core::priority::{default_priority_path, load_priorities, save_priorit
 use crate::core::{
     utf16_match_ranges, AppEntry, Effect, Event, LaunchTarget, LauncherMachine, PanelVisibility,
 };
-use crate::macos::hotkey::{register_global_hotkey, HotkeyHandle, HotkeyPreset};
+use crate::macos::hotkey::{register_global_hotkey, HotkeyError, HotkeyHandle, HotkeyPreset};
 use crate::rex;
 use crate::scanner::{
     default_app_dirs, default_catalog_cache_path, dir_fingerprint, load_catalog_cache,
@@ -1523,6 +1525,149 @@ fn build_controller(
     }
 }
 
+fn show_hotkey_alert(
+    mtm: MainThreadMarker,
+    app: &NSApplication,
+    title: &str,
+    body: &str,
+    buttons: [&str; 3],
+) -> isize {
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    for label in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(label));
+    }
+    alert.runModal()
+}
+
+fn retry_register_hotkey(preset: HotkeyPreset, attempts: usize, delay: Duration) -> Result<HotkeyHandle, HotkeyError> {
+    let mut last_err = HotkeyError::AlreadyClaimed(preset);
+    for attempt in 0..attempts {
+        match register_global_hotkey(preset, on_hotkey_pressed) {
+            Ok(handle) => return Ok(handle),
+            Err(HotkeyError::Other(msg)) => return Err(HotkeyError::Other(msg)),
+            Err(err @ HotkeyError::AlreadyClaimed(_)) => {
+                last_err = err;
+                if attempt + 1 < attempts {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn acquire_global_hotkey(
+    mtm: MainThreadMarker,
+    app: &NSApplication,
+    preset: HotkeyPreset,
+) -> Result<HotkeyHandle, String> {
+    match register_global_hotkey(preset, on_hotkey_pressed) {
+        Ok(handle) => return Ok(handle),
+        Err(HotkeyError::Other(msg)) => return Err(msg),
+        Err(HotkeyError::AlreadyClaimed(_)) => {}
+    }
+
+    let mut auto_disable_attempted = false;
+    let mut auto_disable_error: Option<String> = None;
+    let mut opened_settings = false;
+
+    loop {
+        let can_auto_disable = preset == HotkeyPreset::CmdSpace
+            && !auto_disable_attempted
+            && !opened_settings
+            && spotlight::is_spotlight_cmd_space_enabled();
+
+        if can_auto_disable {
+            let response = show_hotkey_alert(
+                mtm,
+                app,
+                "Cmd+Space is used by Spotlight",
+                "CommandSpace needs Cmd+Space to open. Disable the Spotlight shortcut to use it.",
+                [
+                    "Disable Spotlight Shortcut",
+                    "Open Keyboard Settings",
+                    "Quit",
+                ],
+            );
+
+            if response == NSAlertFirstButtonReturn {
+                auto_disable_attempted = true;
+                match spotlight::disable_spotlight_cmd_space() {
+                    Ok(()) => {
+                        match retry_register_hotkey(preset, 15, Duration::from_millis(100)) {
+                            Ok(handle) => return Ok(handle),
+                            Err(HotkeyError::Other(msg)) => return Err(msg),
+                            Err(HotkeyError::AlreadyClaimed(_)) => {
+                                auto_disable_error = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("warning: could not disable Spotlight shortcut automatically: {err}");
+                        auto_disable_error = Some(err);
+                    }
+                }
+                continue;
+            } else if response == NSAlertSecondButtonReturn {
+                spotlight::open_keyboard_settings();
+                opened_settings = true;
+                continue;
+            } else {
+                return Err(HotkeyError::AlreadyClaimed(preset).to_string());
+            }
+        }
+
+        let (title, body) = if opened_settings {
+            (
+                format!("Disable {} in Keyboard Settings", preset.label()),
+                "Open Keyboard Shortcuts → Spotlight, then uncheck Show Spotlight search. Click Try Again when done.".to_string(),
+            )
+        } else if auto_disable_attempted {
+            let detail = match &auto_disable_error {
+                Some(_) => "macOS blocked the automatic change. Open Keyboard Settings → Keyboard Shortcuts → Spotlight, uncheck Show Spotlight search, then click Try Again.",
+                None => "macOS has not released Cmd+Space yet. Open Keyboard Settings → Keyboard Shortcuts → Spotlight, confirm Show Spotlight search is unchecked, then click Try Again.",
+            };
+            ("Cmd+Space is still in use".to_string(), detail.to_string())
+        } else {
+            (
+                format!("{} is already in use", preset.label()),
+                format!(
+                    "Another app (or another copy of CommandSpace) is using {}. Disable its shortcut or quit it, then click Try Again.",
+                    preset.label()
+                ),
+            )
+        };
+
+        let response = show_hotkey_alert(
+            mtm,
+            app,
+            &title,
+            &body,
+            ["Try Again", "Open Keyboard Settings", "Quit"],
+        );
+
+        if response == NSAlertFirstButtonReturn {
+            match register_global_hotkey(preset, on_hotkey_pressed) {
+                Ok(handle) => return Ok(handle),
+                Err(HotkeyError::Other(msg)) => return Err(msg),
+                Err(HotkeyError::AlreadyClaimed(_)) => continue,
+            }
+        } else if response == NSAlertSecondButtonReturn {
+            spotlight::open_keyboard_settings();
+            opened_settings = true;
+            continue;
+        } else {
+            return Err(HotkeyError::AlreadyClaimed(preset).to_string());
+        }
+    }
+}
+
 pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Result<(), String> {
     let t0 = Instant::now();
     let mtm = MainThreadMarker::new().ok_or("command-space must run on the main thread")?;
@@ -1531,7 +1676,7 @@ pub fn run(preset: HotkeyPreset, open_immediately: bool, log_timing: bool) -> Re
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let t_app = t0.elapsed();
 
-    let hotkey = register_global_hotkey(preset, on_hotkey_pressed)?;
+    let hotkey = acquire_global_hotkey(mtm, &app, preset)?;
     let t_hotkey = t0.elapsed();
 
     let cache_path = default_catalog_cache_path();
