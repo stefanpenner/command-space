@@ -464,7 +464,7 @@ struct RowLayers {
     icon: Retained<CALayer>,
     title: Retained<CATextLayer>,
     subtitle: Retained<CATextLayer>,
-    displayed_key: Option<(String, String, String, Vec<u32>, i32)>,
+    displayed_key: Option<(String, String, String, u64, i32)>,
     displayed_has_icon: bool,
     displayed_selected: bool,
     displayed_visible: bool,
@@ -903,6 +903,7 @@ impl Controller {
 
         let total = self.machine.results().len();
         let visible_count = total.min(MAX_VISIBLE_ROWS);
+        let prev_scroll = self.scroll_offset;
 
         if let Some(sel) = self.machine.selected_idx() {
             if sel < self.scroll_offset {
@@ -917,6 +918,17 @@ impl Controller {
             }
         } else {
             self.scroll_offset = 0;
+        }
+
+        // Rotate existing row CALayers in place when scrolling by fewer than MAX_VISIBLE_ROWS
+        // so surviving rows keep their rasterized CATextLayer/CGImage textures and only shift y.
+        if self.scroll_offset != prev_scroll {
+            let delta = self.scroll_offset as isize - prev_scroll as isize;
+            if delta > 0 && (delta as usize) < MAX_VISIBLE_ROWS {
+                self.rows.rotate_left(delta as usize);
+            } else if delta < 0 && ((-delta) as usize) < MAX_VISIBLE_ROWS {
+                self.rows.rotate_right((-delta) as usize);
+            }
         }
 
         let height = Self::compute_height(visible_count);
@@ -960,6 +972,7 @@ impl Controller {
         }
 
         let selected = self.machine.selected_idx();
+        let query_gen = self.machine.query_gen();
         let mut selected_row_y: Option<f64> = None;
         let mut missing_icons: Vec<Arc<AppEntry>> = Vec::new();
         let row_w = PANEL_WIDTH - 16.0;
@@ -971,7 +984,6 @@ impl Controller {
                     let matched = &self.machine.results()[abs_idx];
                     (Arc::clone(&matched.app), matched.priority)
                 };
-                let matched_indices = self.machine.match_indices_for(&app);
                 let is_selected = selected == Some(abs_idx);
                 let row_top = height
                     - HEADER_HEIGHT
@@ -985,11 +997,11 @@ impl Controller {
                 }
 
                 let needs_content = match &self.rows[i].displayed_key {
-                    Some((id, name, sub, indices, prio)) => {
+                    Some((id, name, sub, qgen, prio)) => {
                         id != &app.id
                             || name != &app.name
                             || sub != &app.subtitle
-                            || indices != &matched_indices
+                            || *qgen != query_gen
                             || *prio != priority
                     }
                     None => true,
@@ -1030,6 +1042,7 @@ impl Controller {
                 }
 
                 if needs_content {
+                    let matched_indices = self.machine.match_indices_for(&app);
                     let display_subtitle = if priority > 0 {
                         format!("↑{priority} · {}", app.subtitle)
                     } else if priority < 0 {
@@ -1081,7 +1094,7 @@ impl Controller {
                         app.id.clone(),
                         app.name.clone(),
                         app.subtitle.clone(),
-                        matched_indices,
+                        query_gen,
                         priority,
                     ));
                 }

@@ -64,6 +64,7 @@ pub struct LauncherMachine {
     panel: PanelVisibility,
     show_epoch: u64,
     query: String,
+    query_gen: u64,
     results: Vec<RankedMatch>,
     selected_idx: Option<usize>,
     app_catalog: Vec<Arc<AppEntry>>,
@@ -92,6 +93,7 @@ impl LauncherMachine {
             panel: PanelVisibility::Hidden,
             show_epoch: 0,
             query: String::new(),
+            query_gen: 0,
             results: Vec::new(),
             selected_idx: None,
             app_catalog: catalog.clone(),
@@ -124,6 +126,10 @@ impl LauncherMachine {
 
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    pub fn query_gen(&self) -> u64 {
+        self.query_gen
     }
 
     pub fn results(&self) -> &[RankedMatch] {
@@ -174,7 +180,10 @@ impl LauncherMachine {
 
     fn hide_panel(&mut self) {
         self.panel = PanelVisibility::Hidden;
-        self.query.clear();
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.query_gen = self.query_gen.wrapping_add(1);
+        }
         self.results.clear();
         self.selected_idx = None;
     }
@@ -219,7 +228,10 @@ impl LauncherMachine {
                 PanelVisibility::Hidden => {
                     self.panel = PanelVisibility::Visible;
                     self.show_epoch = self.show_epoch.saturating_add(1);
-                    self.query.clear();
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        self.query_gen = self.query_gen.wrapping_add(1);
+                    }
                     self.recompute_results_reset_selection();
                     effects.push(Effect::ShowPanel {
                         show_epoch: self.show_epoch,
@@ -256,6 +268,7 @@ impl LauncherMachine {
             Event::QueryChanged(new_query) => {
                 if self.panel == PanelVisibility::Visible && new_query != self.query {
                     self.query = new_query;
+                    self.query_gen = self.query_gen.wrapping_add(1);
                     self.recompute_results_reset_selection();
                     effects.push(Effect::Render);
                 }
@@ -760,5 +773,30 @@ mod tests {
         assert_eq!(m.results()[m.selected_idx().unwrap()].app.name, "Google Chrome");
         assert_eq!(m.results()[m.selected_idx().unwrap()].priority, 0);
         assert_eq!(m.results()[0].app.name, "Chrome Remote Desktop");
+    }
+
+    #[test]
+    fn query_gen_stays_stable_across_arrow_navigation_and_increments_on_query_change() {
+        let mut m = LauncherMachine::new(
+            vec![app("Alpha"), app("Beta"), app("Gamma"), app("Delta")],
+            1,
+        );
+        m.handle(Event::HotkeyPressed);
+        let g0 = m.query_gen();
+
+        m.handle(Event::MoveDown);
+        m.handle(Event::MoveDown);
+        m.handle(Event::MoveUp);
+        assert_eq!(m.query_gen(), g0, "arrow navigation must not bump query_gen");
+
+        m.handle(Event::QueryChanged("a".into()));
+        let g1 = m.query_gen();
+        assert_ne!(g1, g0, "query change must bump query_gen");
+
+        m.handle(Event::MoveDown);
+        assert_eq!(m.query_gen(), g1, "arrow navigation under active query must not bump query_gen");
+
+        m.handle(Event::Escape);
+        assert_ne!(m.query_gen(), g1, "clearing non-empty query on hide must bump query_gen");
     }
 }
